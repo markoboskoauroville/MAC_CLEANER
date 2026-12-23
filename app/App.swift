@@ -192,8 +192,8 @@ final class Model: ObservableObject {
         func go() {
             let look = items.filter { $0.hold.contains("look first") || $0.title.hasPrefix("History") }
             let warn = look.isEmpty ? "" : "\n\nLook again at these:\n" + look.prefix(12).map { $0.name }.joined(separator: "\n") + (look.count > 12 ? "\nand \(look.count - 12) more" : "")
-            let ql = items.contains { $0.url == Disk.quickLook } ? " The Quick Look pictures are emptied by macOS and cannot be put back." : ""
-            guard ask("Clear \(items.count) item\(items.count == 1 ? "" : "s")?", "They go to the Trash and can be put back until it is emptied." + ql + " Cookies, passwords and bookmarks stay." + warn, "Clear") else { return }
+            let q = Disk.quickLook, text = Disk.clearText(quickLook: items.contains { $0.url == q }, others: items.contains { $0.url != q })
+            guard ask("Clear \(items.count) item\(items.count == 1 ? "" : "s")?", text + " Cookies, passwords and bookmarks stay." + warn, "Clear") else { return }
             bg("Clearing…") { let r = Disk.clear(items); DispatchQueue.main.async { self.picked.subtract(items.map { $0.url }); self.report("Privacy", r); self.scan(.privacy) } }
         }
         var open: [Disk.Browser] = []

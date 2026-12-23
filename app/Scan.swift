@@ -482,6 +482,21 @@ enum Disk {
               let all = (o["profile"] as? [String: Any])?["info_cache"] as? [String: [String: Any]] else { return [:] }
         return all.compactMapValues { $0["name"] as? String }
     }
+    /// macOS empties the pictures a moment after its tool has answered: wait until the size has fallen and stands still, at most `tries` looks
+    static func settled(_ before: Int64, tries: Int = 40, pause: Double = 0.25, _ look: () -> Int64) -> Int64 {
+        var last = look()
+        for _ in 0..<tries {
+            Thread.sleep(forTimeInterval: pause)
+            let n = look()
+            if n == last && n < before { return n }
+            last = n
+        }
+        return last
+    }
+    /// what the question before Clear says about getting things back
+    static func clearText(quickLook ql: Bool, others: Bool) -> String {
+        (others ? "They go to the Trash and can be put back until it is emptied." : "") + (ql ? (others ? " " : "") + "The Quick Look pictures are emptied by macOS and cannot be put back." : "")
+    }
     /// The Privacy page's way out. Looks again at the moment of removal: an open browser keeps its files, and nothing that is or
     /// holds cookies, passwords or bookmarks goes.
     static func clear(_ items: [Item], _ run: Running = .now()) -> Result {
@@ -489,7 +504,7 @@ enum Disk {
         for i in items {
             if i.locked { r.failed.append(i.name + " (shown only)"); continue }
             if let q = quickLook, i.url == q {
-                let before = size(q), a = Sys.run("/usr/bin/qlmanage", ["-r", "cache"]), after = size(q)
+                let before = size(q), a = Sys.run("/usr/bin/qlmanage", ["-r", "cache"]), after = a.status == 0 ? settled(before) { size(q) } : before
                 if a.status == 0 { r.done += 1; r.bytes += Swift.max(0, before - after); r.notes.append("Quick Look pictures: \(bytes(before)) before, \(bytes(after)) after") }
                 else { r.failed.append(i.name + ": " + a.out.trimmingCharacters(in: .whitespacesAndNewlines)) }
                 continue

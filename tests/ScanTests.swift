@@ -205,6 +205,11 @@ import AppKit
         check("clearing leaves cookies, passwords, bookmarks, tabs and the open browser", stays.allSatisfy { there(url($0)) }, "\(stays.filter { !there(url($0)) })")
         check("clearing takes the rest", goes.allSatisfy { !there(url($0)) } && pr1.done == 8 && pr1.failed.count == 4, "\(goes.filter { there(url($0)) }) \(pr1)")
 
+        var sizes: [Int64] = [100, 100, 100, 40, 2, 2, 2]
+        check("waits until macOS has emptied the pictures", Disk.settled(100, pause: 0) { sizes.count > 1 ? sizes.removeFirst() : sizes[0] } == 2)
+        check("does not wait for ever", Disk.settled(100, tries: 3, pause: 0) { 100 } == 100)
+        check("the Trash is promised only for what goes there", !Disk.clearText(quickLook: true, others: false).contains("Trash") && Disk.clearText(quickLook: true, others: true).contains("Trash") && !Disk.clearText(quickLook: false, others: true).contains("Quick Look"))
+
         // Space Lens and programs
         check("Space Lens never offers the folders of the home itself", !Disk.lensMayTrash(url("Library")) && !Disk.lensMayTrash(url("Documents")) && !Disk.lensMayTrash(url("Library/Caches")) && !Disk.lensMayTrash(url("Developer")) && !Disk.lensMayTrash(url(".claude")) && !Disk.lensMayTrash(out) && Disk.lensMayTrash(url("m")) && Disk.lensMayTrash(url("m/plain")))
         func pr(_ id: Int32, _ path: String, _ cpu: Double, _ mem: Int64) -> Sys.Proc { Sys.Proc(id: id, uid: getuid(), cpu: cpu, mem: mem, name: URL(fileURLWithPath: path).lastPathComponent, path: path) }
