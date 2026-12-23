@@ -5,7 +5,7 @@ import Foundation
 import AppKit
 
 struct Item: Identifiable, Hashable {
-    let id = UUID()
+    var id: URL { url }      // the same row stays the same row while a list is still filling
     let url: URL
     var size: Int64
     var note = ""
@@ -22,6 +22,41 @@ struct Group: Identifiable {
     var items: [Item] = []
     var denied = false       // macOS does not let us read it: "needs Full Disk Access", never "Zero KB"
     var total: Int64 { items.reduce(0) { $0 + $1.size } }
+    var can: Int64 { items.reduce(0) { $0 + ($1.locked ? 0 : $1.size) } }                          // what may be ticked
+    var safe: Int64 { items.reduce(0) { $0 + ($1.locked || !$1.hold.isEmpty ? 0 : $1.size) } }     // what Tick all takes
+}
+
+/// the Cancel of one scan
+final class Stop {
+    private let lock = NSLock()
+    private var stopped = false
+    var on: Bool { lock.lock(); defer { lock.unlock() }; return stopped }
+    func stop() { lock.lock(); stopped = true; lock.unlock() }
+}
+
+/// Every scan has a number. The answer for a page is taken only from the newest scan of that page; older ones are stopped and
+/// ignored. Used on the main thread only.
+final class Jobs {
+    struct Job { let number: Int; let what: String; let pages: Set<String>; let mayCancel: Bool; let stop = Stop() }
+    private(set) var running: [Job] = []
+    private var newest: [String: Int] = [:]
+    private var count = 0
+    func start(_ what: String, pages: Set<String>, mayCancel: Bool = true) -> Job {
+        count += 1
+        let j = Job(number: count, what: what, pages: pages, mayCancel: mayCancel)
+        for p in pages { newest[p] = count }
+        // a scan nobody waits for any more
+        for old in running where old.mayCancel && !old.pages.contains(where: { newest[$0] == old.number }) { end(old); old.stop.stop() }
+        running.append(j); return j
+    }
+    func mayWrite(_ j: Job, _ page: String) -> Bool { newest[page] == j.number && !j.stop.on }
+    func end(_ j: Job) { running.removeAll { $0.number == j.number } }
+    /// stops what can be stopped and tells which pages are left half full
+    func cancel() -> Set<String> {
+        var half: Set<String> = []
+        for j in running where j.mayCancel { half.formUnion(j.pages.filter { newest[$0] == j.number }); j.stop.stop(); end(j) }
+        return half
+    }
 }
 
 enum Disk {
@@ -43,30 +78,131 @@ enum Disk {
     }
     static var fullAccess: Bool { testHome != nil || !denied(lib("Application Support/com.apple.TCC")) }
 
+    /// files already counted: one with several hard links counts once
+    final class Seen {
+        private struct FileID: Hashable { let dev: dev_t; let ino: UInt64 }
+        private var ids = Set<FileID>()
+        private let lock = NSLock()
+        func first(_ st: stat) -> Bool {
+            if st.st_nlink < 2 { return true }
+            lock.lock(); defer { lock.unlock() }
+            return ids.insert(FileID(dev: st.st_dev, ino: st.st_ino)).inserted
+        }
+    }
     /// the size on disk of a file or of everything under a folder, as `du` counts it: blocks really used, a file with several
     /// hard links once, symbolic links never followed
-    static func size(_ u: URL) -> Int64 {
-        guard let path = strdup(u.path) else { return 0 }
+    static func size(_ u: URL) -> Int64 { walk(u.path, Seen(), nil) }
+
+    private static func walk(_ p: String, _ seen: Seen, _ stop: Stop?) -> Int64 {
+        guard let path = strdup(p) else { return 0 }
         defer { free(path) }
         var argv: [UnsafeMutablePointer<CChar>?] = [path, nil]
         guard let t = fts_open(&argv, FTS_PHYSICAL | FTS_NOCHDIR, nil) else { return 0 }
         defer { fts_close(t) }
-        struct FileID: Hashable { let dev: dev_t; let ino: UInt64 }
-        var seen = Set<FileID>(), n: Int64 = 0
+        var n: Int64 = 0, k = 0
         while let e = fts_read(t) {
+            k += 1; if k % 256 == 0, stop?.on == true { return n }
             let info = Int32(e.pointee.fts_info)
             guard info != FTS_DP, info != FTS_DNR, info != FTS_NS, info != FTS_ERR, let st = e.pointee.fts_statp?.pointee else { continue }
-            if info != FTS_D && st.st_nlink > 1 && !seen.insert(FileID(dev: st.st_dev, ino: st.st_ino)).inserted { continue }
+            if info != FTS_D && !seen.first(st) { continue }
             n += Int64(st.st_blocks) * 512
         }
         return n
     }
+    /// one folder without what is in its folders, and those folders
+    private static func step(_ p: String, _ seen: Seen) -> (Int64, [String]) {
+        var st = stat(); guard lstat(p, &st) == 0 else { return (0, []) }
+        guard st.st_mode & S_IFMT == S_IFDIR else { return (Int64(st.st_blocks) * 512, []) }
+        var n = Int64(st.st_blocks) * 512, subs: [String] = []
+        for name in (try? fm.contentsOfDirectory(atPath: p)) ?? [] {
+            let q = p + "/" + name
+            var s = stat(); guard lstat(q, &s) == 0 else { continue }
+            if s.st_mode & S_IFMT == S_IFDIR { subs.append(q) } else if seen.first(s) { n += Int64(s.st_blocks) * 512 }
+        }
+        return (n, subs)
+    }
+    /// Measures many things at once. The top levels are split between the workers, so one huge folder does not hold up the rest.
+    /// `each` hears every finished one (on any thread). After a stop the unfinished ones are nil: never a half number.
+    static func measure(_ roots: [URL], stop: Stop? = nil, each: ((Int, Int64) -> Void)? = nil) -> [Int64?] {
+        struct Work { let root: Int, path: String, depth: Int }
+        var out = [Int64?](repeating: nil, count: roots.count)
+        if roots.isEmpty { return out }
+        var sum = [Int64](repeating: 0, count: roots.count), open = [Int](repeating: 1, count: roots.count)
+        let seen = roots.map { _ in Seen() }
+        var todo: [Work] = roots.enumerated().reversed().map { Work(root: $0.offset, path: $0.element.path, depth: 0) }
+        var left = roots.count
+        let c = NSCondition()
+        DispatchQueue.concurrentPerform(iterations: min(8, max(2, ProcessInfo.processInfo.activeProcessorCount))) { _ in
+            while true {
+                c.lock()
+                while todo.isEmpty && left > 0 && stop?.on != true { c.wait() }
+                if left == 0 || stop?.on == true { c.broadcast(); c.unlock(); return }
+                let w = todo.removeLast()
+                c.unlock()
+                var n: Int64 = 0, subs: [String] = []
+                if w.depth < 3 { (n, subs) = step(w.path, seen[w.root]) } else { n = walk(w.path, seen[w.root], stop) }
+                c.lock()
+                if stop?.on == true { c.broadcast(); c.unlock(); return }
+                sum[w.root] += n; open[w.root] += subs.count - 1
+                todo += subs.map { Work(root: w.root, path: $0, depth: w.depth + 1) }
+                let done = open[w.root] == 0, total = sum[w.root]
+                if done { out[w.root] = total; left -= 1 }
+                c.broadcast(); c.unlock()
+                if done { each?(w.root, total) }
+            }
+        }
+        return out
+    }
+
+    static func list(_ u: URL, hidden: Bool = true) -> [URL] {
+        (try? fm.contentsOfDirectory(at: u, includingPropertiesForKeys: nil, options: hidden ? [] : [.skipsHiddenFiles])) ?? []
+    }
+    typealias Arrive = ([Group]) -> Void
+    struct Cand { let url: URL; var note = "", hold = "", locked = false }
+    /// a group before it is measured
+    struct Draft { let id: String, title: String, hint: String; var min: Int64 = 0; var cands: [Cand]; var denied = false; var always = true }
+
+    /// measures all groups together and hands over what is ready about three times a second
+    static func fill(_ drafts: [Draft], stop: Stop? = nil, arrive: Arrive? = nil) -> [Group] {
+        var at: [(group: Int, cand: Cand)] = []
+        for (g, d) in drafts.enumerated() { for c in d.cands { at.append((g, c)) } }
+        func build(_ sizes: [Int64?]) -> [Group] {
+            var items = [[Item]](repeating: [], count: drafts.count)
+            for (i, n) in sizes.enumerated() {
+                guard let n, n >= drafts[at[i].group].min else { continue }
+                let c = at[i].cand
+                items[at[i].group].append(Item(url: c.url, size: n, note: c.note, hold: c.hold, locked: c.locked))
+            }
+            var out: [Group] = []
+            for (g, d) in drafts.enumerated() where d.always || d.denied || !items[g].isEmpty {
+                out.append(Group(id: d.id, title: d.title, hint: d.hint, items: items[g].sorted { $0.size > $1.size }, denied: d.denied))
+            }
+            return out
+        }
+        let lock = NSLock()
+        var ready = [Int64?](repeating: nil, count: at.count), last = Date()
+        let sizes = measure(at.map { $0.cand.url }, stop: stop) { i, n in
+            guard let arrive else { return }
+            lock.lock(); defer { lock.unlock() }
+            ready[i] = n
+            if Date().timeIntervalSince(last) > 0.3 { last = Date(); arrive(build(ready)) }
+        }
+        return build(sizes)
+    }
 
     /// the things directly inside a folder, each with its size, largest first
-    static func children(_ u: URL, min: Int64 = 0, hidden: Bool = true) -> [Item] {
-        let opts: FileManager.DirectoryEnumerationOptions = hidden ? [] : [.skipsHiddenFiles]
-        guard let c = try? fm.contentsOfDirectory(at: u, includingPropertiesForKeys: nil, options: opts) else { return [] }
-        return c.map { Item(url: $0, size: size($0)) }.filter { $0.size >= min }.sorted { $0.size > $1.size }
+    static func children(_ u: URL, min: Int64 = 0, hidden: Bool = true, stop: Stop? = nil, arrive: (([Item]) -> Void)? = nil) -> [Item] {
+        let d = Draft(id: "", title: "", hint: "", min: min, cands: list(u, hidden: hidden).map { Cand(url: $0) })
+        let hand: Arrive? = arrive.map { a in { g in a(g[0].items) } }
+        return fill([d], stop: stop, arrive: hand)[0].items
+    }
+
+    /// Space Lens offers the Trash only for what lies in the home folder, and never for the folders macOS itself needs there
+    static func lensMayTrash(_ u: URL) -> Bool {
+        guard inHome(u) else { return false }
+        let up = real(u.deletingLastPathComponent().path), h = real(home.path)
+        if up == h { return !["Library", "Desktop", "Documents", "Downloads", "Movies", "Music", "Pictures", "Public", "Applications", ".Trash"].contains(u.lastPathComponent) }
+        return up != h + "/Library" && up != h + "/.Trash"
     }
 
     static func lib(_ p: String) -> URL { home.appendingPathComponent("Library/" + p) }
@@ -98,19 +234,19 @@ enum Disk {
             return names.map { $0.lowercased() }.contains { $0.count >= 4 && ($0 == last || starts($0)) }
         }
     }
-    static func marked(_ items: [Item], _ run: Running) -> [Item] {
-        items.map { i in var i = i; if i.hold.isEmpty, run.uses(i.name) { i.hold = "in use" }; return i }
+    static func cands(_ urls: [URL], _ run: Running) -> [Cand] {
+        urls.map { Cand(url: $0, hold: run.uses($0.lastPathComponent) ? "in use" : "") }
     }
 
     static let modelWords = ["huggingface", "torch", "whisper", "ollama", "lm-studio", "gpt4all", "speechbrain", "ecapa", "clip", "u2net"]
     static let rebuilt = ["fontconfig", "pip", "uv", "mesa_shader_cache", "pre-commit", "yarn", "go-build", "node", "node-gyp", "typescript", "matplotlib", "bazel", "deno"]
     /// ~/.cache is not one thing: every folder in it on its own line. Models and what we do not know stay out of Tick all.
-    static func dotCache() -> [Item] {
-        children(home.appendingPathComponent(".cache"), min: 1_000_000).map { i in
-            var i = i; let n = i.name.lowercased()
-            if modelWords.contains(where: { n.contains($0) }) { i.hold = "models: downloading again takes long" }
-            else if !rebuilt.contains(n) { i.hold = "not a known cache: look inside first" }
-            return i
+    static func dotCache(_ run: Running) -> [Cand] {
+        cands(list(home.appendingPathComponent(".cache")), run).map { c in
+            var c = c; let n = c.url.lastPathComponent.lowercased()
+            if modelWords.contains(where: { n.contains($0) }) { c.hold = "models: downloading again takes long" }
+            else if !rebuilt.contains(n) { c.hold = "not a known cache: look inside first" }
+            return c
         }
     }
 
@@ -118,42 +254,97 @@ enum Disk {
     static func tickAll(_ groups: [Group]) -> Set<URL> {
         Set(groups.flatMap { $0.items }.filter { $0.hold.isEmpty && !$0.locked }.map { $0.url })
     }
+    /// the one line of Smart Scan: all that may go, what Tick all would take of it, and the group worth opening first
+    static func verdict(_ groups: [Group]) -> (can: Int64, safe: Int64, biggest: Group?) {
+        let can = groups.reduce(Int64(0)) { $0 + $1.can }, safe = groups.reduce(Int64(0)) { $0 + $1.safe }
+        let top = groups.max { ($0.safe, $0.can) < ($1.safe, $1.can) }
+        return (can, safe, top.flatMap { $0.can > 0 ? $0 : nil })
+    }
     /// ticks that still stand after a new scan: only things that are on the page and may be ticked
     static func still(_ picked: Set<URL>, in items: [Item]) -> Set<URL> {
         picked.intersection(items.filter { !$0.locked }.map { $0.url })
     }
 
     // MARK: System Junk
-    static func junk(_ run: Running = .now()) -> [Group] {
-        var g: [Group] = []
-        g.append(Group(id: "caches", title: "User caches", hint: "Files that apps keep to start faster. They are made again when needed.",
-                       items: marked(children(lib("Caches"), min: 1_000_000).filter { $0.name != "Homebrew" }, run)))
-        g.append(Group(id: "logs", title: "User logs", hint: "Diaries of apps and crash reports.",
-                       items: marked(children(lib("Logs"), min: 100_000), run)))
-        var dev: [Item] = []
-        for p in ["Library/Developer/Xcode/DerivedData", "Library/Developer/Xcode/iOS DeviceSupport", "Library/Developer/CoreSimulator/Caches",
-                  ".gradle/caches", ".npm/_cacache", "Library/Caches/Homebrew"] {
-            let u = home.appendingPathComponent(p); let s = size(u)
-            if s > 1_000_000 { dev.append(Item(url: u, size: s)) }
+    /// caches of package managers have their own group, not "User caches"
+    static let packages: [(path: String, tool: String)] = [
+        ("Library/Caches/pip", "pip"), ("Library/Caches/go-build", "go"), ("Library/Caches/Yarn", "yarn"), ("Library/Caches/pnpm", "pnpm"), ("Library/pnpm/store", "pnpm"),
+        ("Library/Caches/CocoaPods", "pod"), (".cargo/registry", "cargo"), (".cargo/git", "cargo")]
+
+    static func junk(_ run: Running = .now(), stop: Stop? = nil, arrive: Arrive? = nil, now: Date = Date()) -> [Group] {
+        func at(_ p: String) -> URL { home.appendingPathComponent(p) }
+        func present(_ u: URL) -> Bool { fm.fileExists(atPath: u.path) }
+        func date(_ u: URL, _ k: URLResourceKey) -> Date {
+            let v = try? u.resourceValues(forKeys: [k])
+            return (k == .creationDateKey ? v?.creationDate : v?.contentModificationDate) ?? now
         }
-        dev += marked(dotCache(), run)
-        g.append(Group(id: "dev", title: "Developer junk", hint: "Build leftovers of Xcode, Gradle, npm and Homebrew. They are made again at the next build.", items: dev.sorted { $0.size > $1.size }))
-        let old = Date().addingTimeInterval(-30 * 86400)
-        let inst = children(home.appendingPathComponent("Downloads"), min: 1_000_000, hidden: false).filter {
-            ["dmg", "pkg", "zip", "iso"].contains($0.url.pathExtension.lowercased()) &&
-            ((try? $0.url.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate) ?? Date()) < old
+        let mb: Int64 = 1_000_000
+        var d: [Draft] = []
+        let own = Set(["Homebrew"] + packages.filter { $0.path.hasPrefix("Library/Caches/") }.map { String($0.path.dropFirst(15)) })
+        d.append(Draft(id: "caches", title: "User caches", hint: "Files that apps keep to start faster. They are made again when needed.", min: mb,
+                       cands: cands(list(lib("Caches")).filter { !own.contains($0.lastPathComponent) }, run)))
+        d.append(Draft(id: "logs", title: "User logs", hint: "Diaries of apps and crash reports.", min: 100_000, cands: cands(list(lib("Logs")), run)))
+        let dev = ["Library/Developer/Xcode/DerivedData", "Library/Developer/Xcode/iOS DeviceSupport", "Library/Developer/CoreSimulator/Caches",
+                   ".gradle/caches", ".npm/_cacache", "Library/Caches/Homebrew"].map(at).filter(present)
+        d.append(Draft(id: "dev", title: "Developer junk", hint: "Build leftovers of Xcode, Gradle, npm and Homebrew. They are made again at the next build.", min: mb,
+                       cands: dev.map { Cand(url: $0) } + dotCache(run)))
+        let names = Set(run.names.map { $0.lowercased() })
+        let pack = packages.filter { present(at($0.path)) }.map { Cand(url: at($0.path), note: "downloads of " + $0.tool, hold: names.contains($0.tool) ? "in use" : "") }
+        d.append(Draft(id: "packages", title: "Package downloads", hint: "What pip, cargo, go, yarn, pnpm and CocoaPods keep. It is downloaded again when a project needs it.", min: mb, cands: pack, always: false))
+        let downloads = list(at("Downloads"), hidden: false)
+        func ext(_ u: URL) -> String { u.pathExtension.lowercased() }
+        let old = now.addingTimeInterval(-30 * 86400)
+        d.append(Draft(id: "installers", title: "Old installers", hint: "Disk images, packages and archives in Downloads older than 30 days.", min: mb,
+                       cands: downloads.filter { ["dmg", "pkg", "zip", "iso"].contains(ext($0)) && date($0, .contentModificationDateKey) < old }.map { Cand(url: $0) }))
+        let day = now.addingTimeInterval(-86400)
+        d.append(Draft(id: "broken", title: "Broken downloads", hint: "Downloads that never finished.",
+                       cands: downloads.filter { ["crdownload", "part", "download"].contains(ext($0)) }.map { Cand(url: $0, hold: date($0, .contentModificationDateKey) > day ? "may still be downloading" : "") }, always: false))
+        let season = now.addingTimeInterval(-90 * 86400)
+        d.append(Draft(id: "shots", title: "Old screenshots", hint: "Screenshots on the Desktop older than 90 days.",
+                       cands: list(at("Desktop"), hidden: false).filter { isScreenshot($0) && date($0, .creationDateKey) < season }.map { Cand(url: $0, hold: "your pictures: look first") }, always: false))
+        let archives = list(at("Library/Developer/Xcode/Archives"), hidden: false).flatMap { ext($0) == "xcarchive" ? [$0] : list($0, hidden: false) }
+        d.append(Draft(id: "archives", title: "Xcode archives", hint: "Apps as they were sent out. Needed to read their crash reports.", cands: archives.map { Cand(url: $0, hold: "needed for crash reports") }, always: false))
+        d.append(Draft(id: "simulators", title: "Old simulators", hint: "Simulated devices whose system is not installed any more.", cands: oldSimulators().map { Cand(url: $0.url, note: $0.name, hold: "look first") }, always: false))
+        let backups = lib("Application Support/MobileSync/Backup")
+        d.append(Draft(id: "backups", title: "iPhone and iPad backups", hint: "Shown only: they are removed in the Finder, on the page of the device.", cands: list(backups, hidden: false).map { Cand(url: $0, note: "shown only", locked: true) }, denied: denied(backups), always: false))
+        let docker = lib("Containers/com.docker.docker/Data")
+        d.append(Draft(id: "docker", title: "Docker", hint: "Shown only: images and containers are cleaned inside Docker.", min: mb, cands: present(docker) ? [Cand(url: docker, note: "shown only", locked: true)] : [], always: false))
+        return fill(d, stop: stop, arrive: arrive)
+    }
+    /// macOS marks its own screenshots; the name is the second sign (a copy can lose the mark)
+    static func isScreenshot(_ u: URL) -> Bool {
+        if getxattr(u.path, "com.apple.metadata:kMDItemIsScreenCapture", nil, 0, 0, 0) > 0 { return true }
+        let n = u.lastPathComponent
+        return ["png", "jpg", "jpeg", "heic", "mov"].contains(u.pathExtension.lowercased()) && (n.hasPrefix("Screenshot 20") || n.hasPrefix("Screen Shot 20") || n.hasPrefix("Screen Recording 20"))
+    }
+    /// simulators that Xcode itself calls unavailable; Xcode there but without an answer: none
+    static func oldSimulators() -> [(url: URL, name: String)] {
+        let dir = lib("Developer/CoreSimulator/Devices")
+        guard testHome == nil, fm.fileExists(atPath: dir.path) else { return [] }
+        if NSWorkspace.shared.urlForApplication(withBundleIdentifier: "com.apple.dt.Xcode") == nil {      // no Xcode at all: none can start
+            return list(dir).filter { UUID(uuidString: $0.lastPathComponent) != nil }.map { u in
+                (u, (NSDictionary(contentsOf: u.appendingPathComponent("device.plist"))?["name"] as? String ?? "simulator") + ", Xcode is not installed")
+            }
         }
-        g.append(Group(id: "installers", title: "Old installers", hint: "Disk images, packages and archives in Downloads older than 30 days.", items: inst))
-        return g
+        let r = Sys.run("/usr/bin/xcrun", ["simctl", "list", "devices", "unavailable", "-j"])
+        return simulators(json: r.out).map { (dir.appendingPathComponent($0.id), $0.name) }.filter { fm.fileExists(atPath: $0.0.path) }
+    }
+    static func simulators(json: String) -> [(id: String, name: String)] {
+        guard let i = json.firstIndex(of: "{"), let o = try? JSONSerialization.jsonObject(with: Data(json[i...].utf8)) as? [String: Any],
+              let all = o["devices"] as? [String: [[String: Any]]] else { return [] }
+        return all.values.flatMap { $0 }.compactMap { v in
+            guard v["isAvailable"] as? Bool == false, let id = v["udid"] as? String, UUID(uuidString: id) != nil else { return nil }
+            return (id, v["name"] as? String ?? id)
+        }
     }
 
     // MARK: Mail Attachments
-    static func mail() -> [Group] {
-        var items: [Item] = [], no = false
+    static func mail(stop: Stop? = nil) -> [Group] {
+        var c: [Cand] = [], no = false
         for p in ["Containers/com.apple.mail/Data/Library/Mail Downloads", "Mail Downloads"] {
-            no = no || denied(lib(p)); items += children(lib(p), min: 1)
+            no = no || denied(lib(p)); c += list(lib(p)).map { Cand(url: $0) }
         }
-        return [Group(id: "mail", title: "Mail downloads", hint: "Copies of attachments you opened in Mail. The originals stay in your mailbox.", items: items.sorted { $0.size > $1.size }, denied: no)]
+        return fill([Draft(id: "mail", title: "Mail downloads", hint: "Copies of attachments you opened in Mail. The originals stay in your mailbox.", min: 1, cands: c, denied: no)], stop: stop)
     }
 
     // MARK: Trash Bins
@@ -166,28 +357,33 @@ enum Disk {
         }
         return t
     }
-    static func trash() -> [Group] {
-        trashFolders().compactMap { t in
-            let it = children(t), no = denied(t)
-            if it.isEmpty && !no && t.path != home.appendingPathComponent(".Trash").path { return nil }
-            let name = t.path.hasPrefix("/Volumes/") ? "Trash on " + t.pathComponents[2] : "Trash"
-            return Group(id: t.path, title: name, hint: "Emptying deletes these for good.", items: it, denied: no)
-        }
+    static func trash(stop: Stop? = nil, arrive: Arrive? = nil) -> [Group] {
+        let main = home.appendingPathComponent(".Trash").path
+        return fill(trashFolders().map { t in
+            Draft(id: t.path, title: t.path.hasPrefix("/Volumes/") ? "Trash on " + t.pathComponents[2] : "Trash", hint: "Emptying deletes these for good.",
+                  cands: list(t).map { Cand(url: $0) }, denied: denied(t), always: t.path == main)
+        }, stop: stop, arrive: arrive)
     }
 
     // MARK: Large & Old Files
     static let bundles = ["photoslibrary", "fcpbundle", "dvr", "dra", "imovielibrary", "tvlibrary", "musiclibrary", "logicx", "band"]
-    static func large(min: Int64 = 100_000_000, limit: Int = 5000) -> [Item] {
-        var out: [Item] = []
+    static func large(min: Int64 = 100_000_000, limit: Int = 5000, stop: Stop? = nil, arrive: (([Item]) -> Void)? = nil) -> [Item] {
+        var out: [Item] = [], last = Date()
+        let lock = NSLock()
+        func keep(_ i: Item) {
+            lock.lock(); defer { lock.unlock() }
+            out.append(i)
+            if let arrive, Date().timeIntervalSince(last) > 0.3 { last = Date(); arrive(out.sorted { $0.size > $1.size }) }
+        }
         let keys: [URLResourceKey] = [.isRegularFileKey, .isDirectoryKey, .contentAccessDateKey, .isPackageKey, .fileSizeKey]
         let skip = ["Library", ".Trash", "Applications"]
         guard let top = try? fm.contentsOfDirectory(at: home, includingPropertiesForKeys: nil, options: [.skipsHiddenFiles]) else { return [] }
         let df = DateFormatter(); df.dateStyle = .medium
         func add(_ f: URL, _ v: URLResourceValues, package: Bool) {
-            if package && denied(f) { out.append(Item(url: f, size: 0, note: "needs Full Disk Access to be measured", locked: true)); return }
+            if package && denied(f) { keep(Item(url: f, size: 0, note: "needs Full Disk Access to be measured", locked: true)); return }
             if !package && Int64(v.fileSize ?? 0) < min { return }      // a file never takes much more than its length
-            let s = size(f); guard s >= min else { return }
-            out.append(Item(url: f, size: s, note: (package ? "one library or project, " : "") + (v.contentAccessDate.map { "opened " + df.string(from: $0) } ?? "never opened"), opened: v.contentAccessDate))
+            let s = walk(f.path, Seen(), stop); guard s >= min, stop?.on != true else { return }
+            keep(Item(url: f, size: s, note: (package ? "one library or project, " : "") + (v.contentAccessDate.map { "opened " + df.string(from: $0) } ?? "never opened"), opened: v.contentAccessDate))
         }
         /// true: a package, taken as one thing and not entered
         func take(_ f: URL) -> Bool {
@@ -196,10 +392,20 @@ enum Disk {
             if v.isRegularFile == true { add(f, v, package: false) }
             return false
         }
-        for t in top where !skip.contains(t.lastPathComponent) {
-            if take(t) { continue }
-            guard let e = fm.enumerator(at: t, includingPropertiesForKeys: keys, options: [.skipsHiddenFiles, .skipsPackageDescendants], errorHandler: { _, _ in true }) else { continue }
-            for case let f as URL in e where take(f) { e.skipDescendants() }
+        // the folders two levels down are shared between the workers: his Developer folder alone is most of the work
+        var parts: [URL] = []
+        for t in top where !skip.contains(t.lastPathComponent) && !take(t) {
+            var st = stat(); guard lstat(t.path, &st) == 0, st.st_mode & S_IFMT == S_IFDIR else { continue }     // a link is not followed
+            for f in list(t, hidden: false) where !take(f) { parts.append(f) }
+        }
+        DispatchQueue.concurrentPerform(iterations: parts.count) { i in
+            if stop?.on == true { return }
+            var st = stat(); guard lstat(parts[i].path, &st) == 0, st.st_mode & S_IFMT == S_IFDIR else { return }
+            guard let e = fm.enumerator(at: parts[i], includingPropertiesForKeys: keys, options: [.skipsHiddenFiles, .skipsPackageDescendants], errorHandler: { _, _ in true }) else { return }
+            for case let f as URL in e {
+                if stop?.on == true { return }
+                if take(f) { e.skipDescendants() }
+            }
         }
         return Array(out.sorted { $0.size > $1.size }.prefix(limit))
     }
@@ -219,27 +425,77 @@ enum Disk {
         guard let id = id?.lowercased() else { return true }
         return !id.hasPrefix("com.apple.") && id != (Bundle.main.bundleIdentifier ?? "community.auroville.maccleaner").lowercased() && id != "community.auroville.maccleaner"
     }
-    static func apps() -> [Item] {
-        var out: [Item] = []
-        for d in appFolders {
-            guard let c = try? fm.contentsOfDirectory(at: d, includingPropertiesForKeys: nil, options: [.skipsHiddenFiles]) else { continue }
-            for a in c where a.pathExtension == "app" && mayUninstall(Bundle(url: a)?.bundleIdentifier) {
-                let v = (Bundle(url: a)?.infoDictionary?["CFBundleShortVersionString"] as? String) ?? ""
-                out.append(Item(url: a, size: size(a), note: v.isEmpty ? "" : "version " + v))
+    static func apps(stop: Stop? = nil, arrive: (([Item]) -> Void)? = nil) -> [Item] {
+        var c: [Cand] = []
+        for a in appFolders.flatMap({ list($0, hidden: false) }) where a.pathExtension == "app" {
+            let b = Bundle(url: a); guard mayUninstall(b?.bundleIdentifier) else { continue }
+            let v = (b?.infoDictionary?["CFBundleShortVersionString"] as? String) ?? ""
+            c.append(Cand(url: a, note: v.isEmpty ? "" : "version " + v))
+        }
+        let hand: Arrive? = arrive.map { a in { g in a(g[0].items) } }
+        return fill([Draft(id: "apps", title: "", hint: "", cands: c)], stop: stop, arrive: hand)[0].items
+    }
+    /// the identifiers of every installed app, also one folder deeper (/Applications/Utilities)
+    static func installed() -> Set<String> {
+        var ids = Set<String>()
+        for u in appFolders.flatMap({ list($0, hidden: false) }) {
+            for a in u.pathExtension == "app" ? [u] : list(u, hidden: false).filter({ $0.pathExtension == "app" }) {
+                if let id = Bundle(url: a)?.bundleIdentifier { ids.insert(id.lowercased()) }
             }
         }
-        return out.sorted { $0.size > $1.size }
+        return ids
     }
-    /// what an app leaves in the Library: found by its bundle identifier, never by a loose name
+    static let keeps = ["Application Support", "Caches", "Preferences", "Preferences/ByHost", "Saved Application State", "Containers", "Group Containers",
+                        "HTTPStorages", "WebKit", "Logs", "Application Scripts", "Cookies"]
+    /// the identifier a Library name carries: "group.org.x.app" and "AB12CD34EF.org.x.app" belong to org.x.app
+    static func identifier(_ name: String) -> String {
+        var n = name.lowercased()
+        if let dot = name.firstIndex(of: "."), name.distance(from: name.startIndex, to: dot) == 10, name[..<dot].allSatisfy({ $0.isNumber || ($0.isUppercase && $0.isASCII) }) { n = String(n.dropFirst(11)) }
+        for p in ["group.", "groups."] where n.hasPrefix(p) { n = String(n.dropFirst(p.count)) }
+        for e in [".plist", ".savedstate", ".binarycookies"] where n.hasSuffix(e) { n = String(n.dropLast(e.count)) }
+        return n
+    }
+    static func belongs(_ name: String, to id: String) -> Bool { name == id || name.hasPrefix(id + ".") }
+    /// What an app leaves in the Library: found by its bundle identifier, never by a loose name. A name that fits another
+    /// installed app better (org.x.app.beta) stays with that one.
     static func leftovers(of app: URL) -> [Item] {
-        guard let id = Bundle(url: app)?.bundleIdentifier, id.count > 5 else { return [] }
-        var out: [Item] = []
-        for p in ["Application Support/\(id)", "Caches/\(id)", "Preferences/\(id).plist", "Saved Application State/\(id).savedState", "Containers/\(id)",
-                  "HTTPStorages/\(id)", "WebKit/\(id)", "Logs/\(id)", "LaunchAgents/\(id).plist", "Application Scripts/\(id)", "Cookies/\(id).binarycookies"] {
-            let u = lib(p)
-            if fm.fileExists(atPath: u.path) { out.append(Item(url: u, size: size(u))) }
+        guard let id = Bundle(url: app)?.bundleIdentifier?.lowercased(), id.count > 5, id.contains(".") else { return [] }
+        let others = installed().filter { $0 != id && $0.hasPrefix(id + ".") }
+        func mine(_ n: String) -> Bool { belongs(n, to: id) && !others.contains { belongs(n, to: $0) } }
+        var urls = keeps.flatMap { list(lib($0)) }.filter { mine(identifier($0.lastPathComponent)) }
+        urls += list(lib("LaunchAgents")).filter { u in
+            guard u.pathExtension == "plist" else { return false }
+            let label = (NSDictionary(contentsOf: u)?["Label"] as? String)?.lowercased() ?? ""
+            return mine(label) || mine(identifier(u.lastPathComponent))
         }
-        return out
+        return fill([Draft(id: "left", title: "", hint: "", cands: urls.map { Cand(url: $0) })])[0].items
+    }
+    /// Library folders and settings that carry an app identifier nobody on this Mac has any more
+    static func orphans(_ run: Running = .now(), stop: Stop? = nil, arrive: Arrive? = nil) -> [Group] {
+        let ids = installed().union(run.ids.map { $0.lowercased() })
+        func maker(_ s: String) -> String { s.split(separator: ".").prefix(2).joined(separator: ".") }
+        let makers = Set(ids.map(maker))
+        var known: [String: Bool] = [:]
+        func lives(_ n: String) -> Bool {
+            if let k = known[n] { return k }
+            var yes = ids.contains { belongs(n, to: $0) || $0.hasPrefix(n + ".") }
+            if !yes && testHome == nil {       // an app anywhere else that macOS knows of
+                var parts = n.split(separator: ".")
+                while !yes && parts.count >= 3 {
+                    if let u = NSWorkspace.shared.urlForApplication(withBundleIdentifier: parts.joined(separator: ".")), !u.path.contains("/.Trash") { yes = true }
+                    parts.removeLast()
+                }
+            }
+            known[n] = yes; return yes
+        }
+        var c: [Cand] = []
+        for u in keeps.flatMap({ list(lib($0), hidden: false) }) {
+            if stop?.on == true { break }
+            let n = identifier(u.lastPathComponent)
+            guard n.range(of: #"^[a-z]{2,12}(\.[a-z0-9_-]+){2,}$"#, options: .regularExpression) != nil, !n.hasPrefix("com.apple."), !lives(n) else { continue }
+            c.append(Cand(url: u, hold: makers.contains(maker(n)) ? "same maker as an installed app" : ""))
+        }
+        return fill([Draft(id: "orphans", title: "Leftovers", hint: "No app with this identifier was found on this Mac. A plug-in or a small tool may still use it: look before you tick.", cands: c)], stop: stop, arrive: arrive)
     }
     /// another copy of the same app: then what it keeps in the Library stays
     static func twin(of app: URL) -> URL? {
@@ -262,26 +518,25 @@ enum Disk {
     }
 
     // MARK: Extensions
-    static func extensions() -> [Group] {
-        func list(_ id: String, _ title: String, _ hint: String, _ paths: [String]) -> Group {
-            var it: [Item] = []
+    static func extensions(stop: Stop? = nil, arrive: Arrive? = nil) -> [Group] {
+        func group(_ id: String, _ title: String, _ hint: String, _ paths: [String]) -> Draft {
+            var c: [Cand] = []
             for p in paths where !(p.hasPrefix("/") && testHome != nil) {
-                it += children(p.hasPrefix("/") ? URL(fileURLWithPath: p) : lib(p), hidden: false).map { i in
-                    var i = i
-                    if p.hasPrefix("/") || id == "audio" { i.locked = true; i.note = "shown only, " + i.url.deletingLastPathComponent().path.replacingOccurrences(of: home.path, with: "~") }
-                    return i
+                for u in list(p.hasPrefix("/") ? URL(fileURLWithPath: p) : lib(p), hidden: false) {
+                    let fixed = p.hasPrefix("/") || id == "audio"
+                    c.append(Cand(url: u, note: fixed ? "shown only, " + u.deletingLastPathComponent().path.replacingOccurrences(of: home.path, with: "~") : "", locked: fixed))
                 }
             }
-            return Group(id: id, title: title, hint: hint, items: it)
+            return Draft(id: id, title: title, hint: hint, cands: c)
         }
-        return [
-            list("agents", "Launch agents (yours)", "Small programs that start by themselves when you log in.", ["LaunchAgents"]),
-            list("agentsAll", "Launch agents and daemons (all users)", "Shown only: removing these needs an administrator, do it with Clean Start.", ["/Library/LaunchAgents", "/Library/LaunchDaemons"]),
-            list("panes", "Preference panes", "Extra pages in System Settings.", ["PreferencePanes", "/Library/PreferencePanes"]),
-            list("ql", "Quick Look and Spotlight plug-ins", "Previews and search helpers added by apps.", ["QuickLook", "/Library/QuickLook", "Spotlight", "/Library/Spotlight"]),
-            list("audio", "Audio plug-ins", "Shown only: your instruments and effects.", ["Audio/Plug-Ins/Components", "/Library/Audio/Plug-Ins/Components", "/Library/Audio/Plug-Ins/VST3"]),
-            list("internet", "Internet plug-ins and services", "Browser plug-ins and Services menu items.", ["Internet Plug-Ins", "/Library/Internet Plug-Ins", "Services"])
-        ]
+        return fill([
+            group("agents", "Launch agents (yours)", "Small programs that start by themselves when you log in.", ["LaunchAgents"]),
+            group("agentsAll", "Launch agents and daemons (all users)", "Shown only: removing these needs an administrator, do it with Clean Start.", ["/Library/LaunchAgents", "/Library/LaunchDaemons"]),
+            group("panes", "Preference panes", "Extra pages in System Settings.", ["PreferencePanes", "/Library/PreferencePanes"]),
+            group("ql", "Quick Look and Spotlight plug-ins", "Previews and search helpers added by apps.", ["QuickLook", "/Library/QuickLook", "Spotlight", "/Library/Spotlight"]),
+            group("audio", "Audio plug-ins", "Shown only: your instruments and effects.", ["Audio/Plug-Ins/Components", "/Library/Audio/Plug-Ins/Components", "/Library/Audio/Plug-Ins/VST3"]),
+            group("internet", "Internet plug-ins and services", "Browser plug-ins and Services menu items.", ["Internet Plug-Ins", "/Library/Internet Plug-Ins", "Services"])
+        ], stop: stop, arrive: arrive)
     }
 
     // MARK: removing
@@ -395,7 +650,32 @@ enum Sys {
             return Proc(id: pid, uid: u, cpu: c, mem: r * 1024, name: URL(fileURLWithPath: path).lastPathComponent, path: path)
         }
     }
-    static func processes() -> [Proc] { parse(sh("ps -Ao pid=,uid=,pcpu=,rss=,comm= -r | head -40")) }
+    static func processes() -> [Proc] { parse(sh("ps -Axo pid=,uid=,pcpu=,rss=,comm=")) }
+
+    /// an application with all its helpers, or the processes of one name
+    struct Program: Identifiable {
+        let id: String, name: String, isApp: Bool
+        var procs: [Proc]
+        var cpu: Double { procs.reduce(0) { $0 + $1.cpu } }
+        var mem: Int64 { procs.reduce(0) { $0 + $1.mem } }
+        /// an app quits as a whole; of several loose processes each one is quit by itself
+        var mayQuit: Bool { !procs.contains { $0.id == getpid() } && (isApp ? procs.contains { $0.mayQuit } : procs.count == 1 && procs[0].mayQuit) }
+    }
+    /// the outermost .app a path lies in
+    static func appPath(_ path: String) -> String? {
+        guard path.hasPrefix("/"), let r = path.range(of: ".app/") else { return nil }
+        return String(path[..<r.lowerBound]) + ".app"
+    }
+    static func programs(_ all: [Proc], byMemory: Bool) -> [Program] {
+        var d: [String: Program] = [:]
+        for p in all {
+            let app = appPath(p.path), key = app ?? p.name
+            if d[key] == nil { d[key] = Program(id: key, name: app.map { String(URL(fileURLWithPath: $0).lastPathComponent.dropLast(4)) } ?? p.name, isApp: app != nil, procs: []) }
+            d[key]!.procs.append(p)
+        }
+        return d.values.map { g in var g = g; g.procs.sort { byMemory ? $0.mem > $1.mem : $0.cpu > $1.cpu }; return g }
+            .sorted { a, b in byMemory ? (a.mem, a.name) > (b.mem, b.name) : (a.cpu, a.mem, a.name) > (b.cpu, b.mem, b.name) }
+    }
     /// the number may belong to another program by the time he answers the question
     static func same(_ p: Proc) -> Bool {
         sh("ps -o comm= -p \(p.id)").trimmingCharacters(in: .whitespacesAndNewlines) == p.path.trimmingCharacters(in: .whitespaces)

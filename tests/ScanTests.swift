@@ -112,6 +112,79 @@ import AppKit
         check("not opened for a year", Disk.show(l, min: 0, months: 12, oldestFirst: false).map { $0.name } == ["big"])
         check("longest unopened first", Disk.show(l, min: 0, months: 0, oldestFirst: true).first?.name == "big")
 
+        // v3: many at once
+        for i in 0..<40 { for k in 0..<30 { file("wide/\(i % 7)/\(i)/deep/er/f\(k)", 3000 + k) } }
+        try! fm.linkItem(at: url("wide/0/0/deep/er/f0"), to: url("wide/1/again")); try! fm.linkItem(at: url("wide/0/0/deep/er/f1"), to: url("wide/top"))
+        let roots = [url("wide"), url("m"), url("Library"), url("m/link"), url("nowhere"), url("m/plain")]
+        let many = Disk.measure(roots), single = roots.map { Disk.size($0) }
+        check("measured together = measured one by one = du", many.compactMap { $0 } == single && (single[0] + 1023) / 1024 == du(roots[0]), "\(many) \(single)")
+        var heard: [Int: Int64] = [:]; let hl = NSLock()
+        _ = Disk.measure(roots) { i, n in hl.lock(); heard[i] = n; hl.unlock() }
+        check("every row is handed over once ready", heard.count == roots.count && heard[0] == single[0])
+        let halt = Stop(); halt.stop()
+        check("after Cancel there is no half number", Disk.measure(roots, stop: halt).allSatisfy { $0 == nil })
+        let mid = Stop(); var got = 0
+        let part = Disk.measure((0..<40).map { url("wide/\($0 % 7)/\($0)") }, stop: mid) { _, _ in hl.lock(); got += 1; if got == 3 { mid.stop() }; hl.unlock() }
+        check("Cancel in the middle ends, the rest is nil", part.contains { $0 == nil } && part.contains { $0 != nil })
+
+        // the numbers of the scans
+        let jobs = Jobs(), first = jobs.start("slow", pages: ["lens"]), second = jobs.start("fast", pages: ["lens"])
+        check("the older answer is ignored and stopped", !jobs.mayWrite(first, "lens") && first.stop.on && jobs.mayWrite(second, "lens") && jobs.running.map { $0.number } == [second.number])
+        let smart = jobs.start("smart", pages: ["junk", "mail"]), junk = jobs.start("junk", pages: ["junk"])
+        check("a Smart Scan keeps the pages nobody asked again", !jobs.mayWrite(smart, "junk") && jobs.mayWrite(smart, "mail") && !smart.stop.on && jobs.mayWrite(junk, "junk"))
+        jobs.end(junk); check("the first to end does not hide the others", jobs.running.count == 2)
+        let work = jobs.start("moving", pages: ["work"], mayCancel: false), stopped = jobs.cancel()
+        check("Cancel stops scans, never a removal", stopped == ["lens", "mail"] && jobs.running.map { $0.number } == [work.number] && !work.stop.on && !jobs.mayWrite(second, "lens"), "\(stopped)")
+
+        // Smart Scan's one line
+        func it(_ n: Int64, _ hold: String = "", _ locked: Bool = false) -> Item { Item(url: url("i\(n)"), size: n, hold: hold, locked: locked) }
+        let v = Disk.verdict([Group(id: "a", title: "A", hint: "", items: [it(10), it(100, "in use")]), Group(id: "b", title: "B", hint: "", items: [it(30), it(1000, "", true)])])
+        check("can go, safe, and the group to review", v.can == 140 && v.safe == 40 && v.biggest?.id == "b", "\(v)")
+        check("nothing found, nothing to review", Disk.verdict([Group(id: "a", title: "", hint: "")]).biggest == nil)
+
+        // more kinds of junk
+        file(".cargo/registry/x"); file("Library/Caches/pip/x"); file("Library/Caches/CocoaPods/x")
+        let half = file("Downloads/film.mkv.crdownload", 10), half2 = file("Downloads/old.iso.part", 10)
+        func age(_ u: URL, _ days: Double) { try! fm.setAttributes([.modificationDate: Date().addingTimeInterval(-days * 86400), .creationDate: Date().addingTimeInterval(-days * 86400)], ofItemAtPath: u.path) }
+        age(half2, 5)
+        age(file("Desktop/Screenshot 2026-01-02 at 10.00.00.png", 10), 200); file("Desktop/Screenshot 2026-12-20 at 10.00.00.png", 10); age(file("Desktop/letter.png", 10), 200)
+        file("Library/Developer/Xcode/Archives/2026-01-02/App.xcarchive/x"); file("Library/Application Support/MobileSync/Backup/0001/x"); file("Library/Containers/com.docker.docker/Data/x")
+        let j = Disk.junk(run); func group(_ id: String) -> [Item] { j.first { $0.id == id }?.items ?? [] }
+        check("package downloads have their own group", Set(group("packages").map { $0.name }) == ["pip", "CocoaPods", "registry"] && !group("caches").contains { $0.name == "pip" }, "\(group("packages").map { $0.name })")
+        check("a fresh download is held, an old broken one not", group("broken").first { $0.url.lastPathComponent == half.lastPathComponent }?.hold.isEmpty == false && group("broken").first { $0.url.lastPathComponent == half2.lastPathComponent }?.hold == "")
+        check("only old screenshots", group("shots").map { $0.name } == ["Screenshot 2026-01-02 at 10.00.00.png"], "\(group("shots").map { $0.name })")
+        check("backups and Docker are shown only", group("backups").count == 1 && group("docker").count == 1 && (group("backups") + group("docker")).allSatisfy { $0.locked })
+        let all = Disk.tickAll(j).map { $0.path }
+        check("Tick all leaves archives, screenshots, backups and Docker", group("archives").count == 1 && !all.contains { $0.contains("Archives") || $0.contains("Desktop") || $0.contains("MobileSync") || $0.contains("docker") })
+        check("nothing is listed twice", Set(j.flatMap { $0.items }.map { $0.url }).count == j.flatMap { $0.items }.count)
+        check("simulators are read", Disk.simulators(json: "{\"devices\":{\"r\":[{\"udid\":\"11111111-2222-3333-4444-555555555555\",\"name\":\"iPhone 8\",\"isAvailable\":false},{\"udid\":\"../x\",\"name\":\"bad\",\"isAvailable\":false},{\"udid\":\"11111111-2222-3333-4444-555555555556\",\"name\":\"new\",\"isAvailable\":true}]}}").map { $0.name } == ["iPhone 8"])
+
+        // leftovers, wider
+        let big = app("Big", "org.wide.big"); _ = app("Big Beta", "org.wide.big.beta")
+        let its = ["Library/Group Containers/AB12CD34EF.org.wide.big/x", "Library/Group Containers/group.org.wide.big.shared/x", "Library/Preferences/ByHost/org.wide.big.1234.plist", "Library/Caches/org.wide.big.helper/x"]
+        let notIts = ["Library/Caches/org.wide.big.beta/x", "Library/Preferences/org.wide.big.beta.plist", "Library/Caches/org.wide.bigger/x", "Library/Application Support/Big/x"]
+        (its + notIts).forEach { file($0, 100) }
+        for (f, l) in [("one", "org.wide.big.agent"), ("two", "org.other.agent")] {
+            try! fm.createDirectory(at: url("Library/LaunchAgents"), withIntermediateDirectories: true)
+            try! PropertyListSerialization.data(fromPropertyList: ["Label": l], format: .xml, options: 0).write(to: url("Library/LaunchAgents/\(f).plist"))
+        }
+        let w = Set(Disk.leftovers(of: big).map { $0.url.path.replacingOccurrences(of: Disk.home.path + "/", with: "") })
+        let want = Set(its.map { $0.hasSuffix("/x") ? String($0.dropLast(2)) : $0 } + ["Library/LaunchAgents/one.plist"])
+        check("leftovers by identifier, not those of another app", w == want, "\(w.symmetricDifference(want))")
+        file("Library/Application Support/org.gone.app/x", 100); file("Library/Preferences/org.wide.old.plist", 100); file("Library/Application Support/Loose Name/x", 100); file("Library/Caches/com.apple.thing2/x", 100)
+        let o = Disk.orphans(Disk.Running())[0].items, on = Set(o.map { $0.name })
+        check("leftovers of apps that are gone", on.isSuperset(of: ["org.gone.app", "org.wide.old.plist"]) && on.isDisjoint(with: ["org.wide.big.helper", "org.wide.big.beta", "Loose Name", "com.apple.thing2"]), "\(on)")
+        check("same maker is said", o.first { $0.name == "org.wide.old.plist" }?.hold.isEmpty == false && o.first { $0.name == "org.gone.app" }?.hold == "")
+
+        // Space Lens and programs
+        check("Space Lens never offers the folders of the home itself", !Disk.lensMayTrash(url("Library")) && !Disk.lensMayTrash(url("Documents")) && !Disk.lensMayTrash(url("Library/Caches")) && !Disk.lensMayTrash(out) && Disk.lensMayTrash(url("m")) && Disk.lensMayTrash(url("m/plain")))
+        func pr(_ id: Int32, _ path: String, _ cpu: Double, _ mem: Int64) -> Sys.Proc { Sys.Proc(id: id, uid: getuid(), cpu: cpu, mem: mem, name: URL(fileURLWithPath: path).lastPathComponent, path: path) }
+        let c = "/Applications/Google Chrome.app/Contents/", ps = [pr(901, c + "MacOS/Google Chrome", 5, 10), pr(902, c + "Frameworks/H.app/Contents/MacOS/H", 20, 20), pr(903, "/opt/node", 22, 5), pr(904, "node", 1, 1)]
+        let byCPU = Sys.programs(ps, byMemory: false), byMem = Sys.programs(ps + [pr(905, "/opt/big", 0, 99)], byMemory: true)
+        check("helpers are summed with their app", byCPU.map { $0.name } == ["Google Chrome", "node"] && byCPU[0].cpu == 25 && byCPU[0].mem == 30 && byCPU[0].procs.count == 2, "\(byCPU)")
+        check("sorted by memory", byMem.map { $0.name } == ["big", "Google Chrome", "node"])
+        check("several loose programs are not quit as one", byCPU[0].mayQuit && !byCPU[1].mayQuit && byMem[0].mayQuit)
+
         // numbers and tools
         check("memory is 16 GB", memory(17_179_869_184).hasPrefix("16"), memory(17_179_869_184))
         check("swap is read", Sys.swapBytes("total = 9216.00M  used = 7958.00M  free = 1258.00M") == 7958 * 1_048_576)
