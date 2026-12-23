@@ -711,7 +711,7 @@ enum Disk {
         let p = u.standardizedFileURL, up = real(p.deletingLastPathComponent().path), h = real(home.path)
         return p.lastPathComponent != ".." && p.path != home.path && (up == h || up.hasPrefix(h + "/"))
     }
-    private static func trashOne(_ u: URL) throws {
+    static func trashOne(_ u: URL) throws {
         guard testHome != nil else { try fm.trashItem(at: u, resultingItemURL: nil); return }
         let bin = home.appendingPathComponent(".Trash"); try fm.createDirectory(at: bin, withIntermediateDirectories: true)
         var to = bin.appendingPathComponent(u.lastPathComponent), k = 2
@@ -783,10 +783,11 @@ enum Disk {
 }
 
 enum Sys {
-    /// Both outputs in one pipe that is read to its end: nothing can fill up and hang.
-    static func run(_ exe: String, _ args: [String]) -> (out: String, status: Int32) {
+    /// Both outputs in one pipe that is read to its end: nothing can fill up and hang. errors: false leaves the error text out (for JSON).
+    static func run(_ exe: String, _ args: [String], errors: Bool = true, env: [String: String] = [:]) -> (out: String, status: Int32) {
         let p = Process(); p.executableURL = URL(fileURLWithPath: exe); p.arguments = args
-        let o = Pipe(); p.standardOutput = o; p.standardError = o; p.standardInput = FileHandle.nullDevice
+        let o = Pipe(); p.standardOutput = o; p.standardError = errors ? o : FileHandle.nullDevice; p.standardInput = FileHandle.nullDevice
+        p.environment = ProcessInfo.processInfo.environment.merging(["PATH": "/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin", "GH_PROMPT_DISABLED": "1"]) { $1 }.merging(env) { $1 }
         do { try p.run() } catch { return (error.localizedDescription, -1) }
         let d = o.fileHandleForReading.readDataToEndOfFile(); p.waitUntilExit()
         return (String(decoding: d, as: UTF8.self), p.terminationStatus)

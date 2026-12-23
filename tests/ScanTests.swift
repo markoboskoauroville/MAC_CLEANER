@@ -219,6 +219,56 @@ import AppKit
         check("sorted by memory", byMem.map { $0.name } == ["big", "Google Chrome", "node"])
         check("several loose programs are not quit as one", byCPU[0].mayQuit && !byCPU[1].mayQuit && byMem[0].mayQuit)
 
+        // Updater
+        check("versions are compared by number", Updates.newer("3.7.10", than: "3.7.9") && Updates.newer("5.8", than: "5.6.1") && !Updates.newer("3.3.3,5004", than: "3.3.3") && !Updates.newer("2.0", than: "2.0.0"))
+        check("only vN is a version", Updates.number(tag: "v12") == 12 && Updates.number(tag: "backup-v12") == nil && Updates.number(tag: "v1.2") == nil)
+        func mapp(_ dir: String, _ name: String, _ id: String, _ v: String, _ build: String, _ says: String) -> URL {
+            let u = url(dir + "/" + name + ".app"), x = file(dir + "/" + name + ".app/Contents/MacOS/x", 10)
+            try! Data(("\0\u{1}" + says + "\0").utf8).write(to: x); try! fm.setAttributes([.posixPermissions: 0o755], ofItemAtPath: x.path)
+            try! PropertyListSerialization.data(fromPropertyList: ["CFBundleIdentifier": id, "CFBundleName": name, "CFBundleExecutable": "x", "CFBundlePackageType": "APPL", "CFBundleShortVersionString": v, "CFBundleVersion": build], format: .xml, options: 0).write(to: u.appendingPathComponent("Contents/Info.plist"))
+            return u
+        }
+        let me = Updates.owner + "/"
+        let ua = [mapp("Up", "One (Mantra)", "org.m.one", "2", "2", me + "ONE"), mapp("Up", "Two", "org.m.two", "4", "5", me + "TWO"), mapp("Up", "Three", "org.m.three", "3", "3", me + "THREE"),
+                  mapp("Up", "Four", "org.m.four", "35", "35", me + "HELPER\0" + me + "FOUR.git"), mapp("Up", "Five", "org.m.five", "1", "1", me + "FIVE"), mapp("Up", "Six", "org.m.six", "1", "1", "nothing"), mapp("Up", "Seven", "org.m.seven", "7", "7", me + "GONE")]
+        check("the repositories a program names", Updates.repos(in: ua[3].appendingPathComponent("Contents/MacOS/x")) == ["HELPER", "FOUR"])
+        // the shape of a real answer of `gh api graphql`, 23.12.2026
+        let latest = ["ONE": ("v3", ["notes.txt", "app.zip"]), "TWO": ("v5", ["app.zip"]), "THREE": ("backup-v9", ["THREE.zip"]), "HELPER": ("v31", ["app.zip"]), "FOUR": ("v35", ["app.zip"]), "FIVE": ("v25", ["five.apk"])]
+        let answer: ([String]) -> String = { rs in
+            "{\"data\":{" + rs.enumerated().map { i, r in latest[r].map { l in "\"r\(i)\":{\"latestRelease\":{\"tagName\":\"\(l.0)\",\"releaseAssets\":{\"nodes\":[" + l.1.map { "{\"name\":\"\($0)\"}" }.joined(separator: ",") + "]}}}" } ?? "\"r\(i)\":null" }.joined(separator: ",") + "},\"errors\":[{\"type\":\"NOT_FOUND\"}]}"
+        }
+        let um = Updates.mantra(ua, open: Updates.Open(), github: answer)
+        check("only the app with a newer app release is offered", um?.list.map { $0.name } == ["One (Mantra)"] && um?.asked == 6 && um?.list.first?.new == "3", "\(String(describing: um))")
+        check("no answer is not 'all new'", Updates.mantra(ua, open: Updates.Open(), github: { _ in "" }) == nil && Updates.brew(outdated: "", info: "", folder: url("Up"), open: Updates.Open()) == nil)
+        let oneOpen = Updates.Open(paths: [ua[0].path + "/Contents/MacOS/x"])
+        check("an open app carries no tick", Updates.mantra(ua, open: oneOpen, github: answer)?.list.first.map { Updates.item($0).locked && $0.hold == Updates.isOpen } == true)
+        _ = mapp("Up", "Self", "org.c.self", "9.1", "1", ""); _ = mapp("Up", "Term", "org.c.term", "3.6.11", "1", ""); _ = mapp("Up", "Plain", "org.c.plain", "5.6.1", "0", "")
+        func ck(_ n: String, _ old: String, _ new: String) -> String { "{\"name\":\"\(n)\",\"installed_versions\":[\"\(old)\"],\"current_version\":\"\(new)\",\"pinned\":false}" }
+        func inf(_ n: String, _ arts: String) -> String { "{\"token\":\"\(n)\",\"full_token\":\"\(n)\",\"name\":[\"\(n.capitalized)\"],\"artifacts\":[\(arts)]}" }
+        let ub = Updates.brew(outdated: "{\"formulae\":[],\"casks\":[" + [ck("self", "8.0", "9.1,77"), ck("term", "3.6.11", "3.7.10"), ck("plain", "5.6", "5.8"), ck("gone", "1.1", "1.4"), ck("pack", "1", "2"), ck("late", "latest", "latest"), ck("cli", "1.0", "1.1")].joined(separator: ",") + "]}",
+                              info: "{\"casks\":[" + [inf("self", "{\"app\":[\"Self.app\"]}"), inf("term", "{\"uninstall\":[{\"quit\":\"org.c.term\"}]},{\"app\":[\"Term.app\"]}"), inf("plain", "{\"app\":[\"Plain.app\"]}"), inf("gone", "{\"app\":[\"Gone.app\"]}"), inf("pack", "{\"pkg\":[\"p.pkg\"]}"), inf("late", ""), inf("cli", "{\"binary\":[\"cli\"]}")].joined(separator: ",") + "]}",
+                              folder: url("Up"), open: Updates.Open(ids: ["org.c.term"]))
+        let uh = Dictionary(uniqueKeysWithValues: (ub?.list ?? []).map { ($0.name, $0.hold) })
+        check("brew: updated itself and no number are left out", Set(uh.keys) == ["Term", "Plain", "Gone", "Pack", "Cli"] && ub?.left == 2, "\(uh)")
+        check("brew: open, gone and password are held, the rest may go", uh["Term"] == Updates.isOpen && uh["Gone"]?.hasPrefix("not in Applications") == true && uh["Pack"]?.contains("password") == true && uh["Plain"] == "" && uh["Cli"] == "", "\(uh)")
+        // the swap, with a made-up release
+        func zip(_ v: String, _ id: String, _ to: URL) -> String? {
+            try? fm.removeItem(at: url("rel")); let a = mapp("rel", "One (Mantra)", id, v, v, me + "ONE")
+            return Sys.run("/usr/bin/ditto", ["-c", "-k", "--keepParent", a.path, to.path]).status == 0 ? nil : "zip"
+        }
+        let offer = um?.list ?? [], ver = { Updates.whole(Updates.plist(ua[0])) }
+        let u1 = Updates.run(offer, open: { oneOpen }, sign: "-") { _, _, _, _ in "never asked" }
+        check("an app opened since is left as it is", u1.done == 0 && u1.failed.first?.contains("is open") == true && ver() == 2, "\(u1)")
+        let u2 = Updates.run(offer, open: { Updates.Open() }, sign: "-") { _, _, z, d in zip("3", "org.other", d.appendingPathComponent(z)) }
+        check("a release with another app changes nothing", u2.done == 0 && u2.failed.first?.contains("another application") == true && ver() == 2, "\(u2)")
+        let u3 = Updates.run(offer, open: { Updates.Open() }, sign: "-") { _, _, z, d in zip("2", "org.m.one", d.appendingPathComponent(z)) }
+        check("a release that is not newer changes nothing", u3.done == 0 && ver() == 2, "\(u3)")
+        let u4 = Updates.run(offer, open: { Updates.Open() }, sign: "no such identity") { _, _, z, d in zip("3", "org.m.one", d.appendingPathComponent(z)) }
+        check("a failed signature changes nothing", u4.done == 0 && u4.failed.first?.contains("signing") == true && ver() == 2, "\(u4)")
+        let u5 = Updates.run(offer, open: { Updates.Open() }, sign: "-") { _, _, z, d in zip("3", "org.m.one", d.appendingPathComponent(z)) }
+        check("the update stands, the old one is in the Trash", u5.done == 1 && u5.failed.isEmpty && ver() == 3 && there(url(".Trash/One (Mantra) (old v2).app")) && !there(url("Up/One (Mantra) (old v2).app")), "\(u5)")
+        check("nothing is left of the download", Disk.list(Disk.lib("Caches/community.auroville.maccleaner/updates")).isEmpty)
+
         // numbers and tools
         check("memory is 16 GB", memory(17_179_869_184).hasPrefix("16"), memory(17_179_869_184))
         check("swap is read", Sys.swapBytes("total = 9216.00M  used = 7958.00M  free = 1258.00M") == 7958 * 1_048_576)

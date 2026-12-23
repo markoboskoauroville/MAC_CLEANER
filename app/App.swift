@@ -4,25 +4,25 @@
 import SwiftUI
 import AppKit
 
-let VERSION = 4
+let VERSION = 5
 let APP_NAME = "Mac Cleaner (Mantra)"
 
 enum Page: String, CaseIterable, Identifiable {
     case smart = "Smart Scan", junk = "System Junk", mail = "Mail Attachments", trash = "Trash Bins", privacy = "Privacy"
     case optimize = "Optimization", maintain = "Maintenance"
-    case uninstall = "Uninstaller", ext = "Extensions"
+    case uninstall = "Uninstaller", updates = "Updater", ext = "Extensions"
     case lens = "Space Lens", large = "Large & Old Files", shred = "Shredder"
     var id: String { rawValue }
     var icon: String {
         switch self {
         case .smart: return "sparkles"; case .junk: return "internaldrive"; case .mail: return "envelope"; case .trash: return "trash"; case .privacy: return "hand.raised"
         case .optimize: return "slider.horizontal.3"; case .maintain: return "wrench.and.screwdriver"
-        case .uninstall: return "app.badge.checkmark"; case .ext: return "puzzlepiece.extension"
+        case .uninstall: return "app.badge.checkmark"; case .updates: return "arrow.triangle.2.circlepath"; case .ext: return "puzzlepiece.extension"
         case .lens: return "circle.grid.cross"; case .large: return "doc.badge.clock"; case .shred: return "scissors"
         }
     }
     static let sections: [(String, [Page])] = [("", [.smart]), ("Cleanup", [.junk, .mail, .trash, .privacy]), ("Speed", [.optimize, .maintain]),
-                                               ("Applications", [.uninstall, .ext]), ("Files", [.lens, .large, .shred])]
+                                               ("Applications", [.uninstall, .updates, .ext]), ("Files", [.lens, .large, .shred])]
 }
 
 final class Model: ObservableObject {
@@ -38,6 +38,7 @@ final class Model: ObservableObject {
     @Published var groups: [Page: [Group]] = [:]
     @Published var large: [Item] = []
     @Published var apps: [Item] = []
+    private var updates: [Update] = []
     @Published var picked: Set<URL> = []
     @Published var health = Sys.Health()
     @Published var programs: [Sys.Program] = []
@@ -99,6 +100,11 @@ final class Model: ObservableObject {
         case .trash: lookGroups("Looking into the Trash…", p) { Disk.trash(stop: $0, arrive: $1) }
         case .privacy: lookGroups("Looking at lists, caches and history…", p) { Disk.privacy(stop: $0, arrive: $1) }
         case .ext: lookGroups("Listing extensions…", p) { Disk.extensions(stop: $0, arrive: $1) }
+        case .updates:
+            look("Asking GitHub and Homebrew…", [p]) { stop, put in
+                let r = Updates.look(stop: stop) { part in put(p) { self.groups[p] = part } }
+                put(p) { self.groups[p] = r.groups; self.updates = r.updates; if self.page == p { self.prune() } }
+            }
         case .large:
             look("Looking for large files…", [p]) { stop, put in
                 let l = Disk.large(stop: stop) { part in put(p) { self.large = part } }
@@ -135,7 +141,7 @@ final class Model: ObservableObject {
     func needsScan(_ p: Page) -> Bool {
         if jobs.running.contains(where: { $0.pages.contains(p.rawValue) }) { return false }
         switch p {
-        case .junk, .mail, .trash, .privacy, .ext: return groups[p] == nil
+        case .junk, .mail, .trash, .privacy, .updates, .ext: return groups[p] == nil
         case .large: return large.isEmpty
         case .uninstall: return apps.isEmpty
         case .lens: return lens.isEmpty
@@ -215,6 +221,14 @@ final class Model: ObservableObject {
             else { DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) { wait(k - 1) } }
         }
         wait(40)
+    }
+    func updatePicked() {
+        guard !working else { return }
+        prune()
+        let u = updates.filter { picked.contains($0.url) }; guard !u.isEmpty else { return }
+        let old = u.contains { if case .mantra = $0.source { return true }; return false } ? "\n\nThe old version of a Mantra app goes to the Trash." : ""
+        guard ask("Update \(u.count) app\(u.count == 1 ? "" : "s")?", u.prefix(20).map { "\($0.name): \($0.have) → \($0.new)" }.joined(separator: "\n") + (u.count > 20 ? "\nand \(u.count - 20) more" : "") + old, "Update") else { return }
+        bg("Updating \(u.count == 1 ? u[0].name : "\(u.count) apps")…") { let r = Updates.run(u); DispatchQueue.main.async { self.picked = []; self.report("Updated", r); self.scan(.updates) } }
     }
     /// one row of Space Lens
     func trashFromLens(_ i: Item) {
@@ -429,6 +443,7 @@ struct Root: View {
         case .mail: Groups(m: m, page: .mail, action: "Move to Trash") { m.trashPicked(then: .mail) }
         case .trash: Groups(m: m, page: .trash, action: "Empty Trash", pick: false) { m.emptyTrash() }
         case .privacy: Groups(m: m, page: .privacy, action: "Clear") { m.clearPicked() }
+        case .updates: Groups(m: m, page: .updates, action: "Update") { m.updatePicked() }
         case .ext: Groups(m: m, page: .ext, action: "Move to Trash") { m.trashPicked(then: .ext) }
         case .optimize: Optimize(m: m)
         case .maintain: Maintain(m: m)
@@ -479,7 +494,7 @@ struct AccessLine: View {
 struct Row: View {
     @ObservedObject var m: Model
     let item: Item, pick: Bool
-    var max: Int64 = 0
+    var max: Int64 = 0, sized = true
     var body: some View {
         HStack(spacing: 10) {
             if pick {
@@ -493,7 +508,7 @@ struct Row: View {
             if !item.hold.isEmpty { Text(item.hold).font(.system(size: 11)).foregroundStyle(C.acc2).lineLimit(1) }
             Spacer()
             if max > 0 { GeometryReader { g in RoundedRectangle(cornerRadius: 2).fill(C.acc.opacity(0.6)).frame(width: Swift.max(2, g.size.width * CGFloat(item.size) / CGFloat(max))) }.frame(width: 140, height: 6) }
-            Text(bytes(item.size)).font(.system(size: 12).monospacedDigit()).foregroundStyle(C.dim).frame(width: 80, alignment: .trailing)
+            if sized { Text(bytes(item.size)).font(.system(size: 12).monospacedDigit()).foregroundStyle(C.dim).frame(width: 80, alignment: .trailing) }
             Button { NSWorkspace.shared.activateFileViewerSelecting([item.url]) } label: { Image(systemName: "magnifyingglass").fontWeight(.light) }
                 .buttonStyle(.plain).foregroundStyle(C.dim).help("Show in Finder").accessibilityLabel("Show \(item.name) in Finder")
         }.padding(.vertical, 4)
@@ -511,14 +526,16 @@ struct HalfLine: View {
 struct GroupCard: View {
     @ObservedObject var m: Model
     let g: Group, pick: Bool
-    var sum: String { g.denied && g.total == 0 ? "needs Full Disk Access" : bytes(g.total) }
+    var counted = false      // apps are counted, files are weighed
+    var sum: String { if counted { return "\(g.items.count)" }; return g.denied && g.total == 0 ? "needs Full Disk Access" : bytes(g.total) }
     var body: some View {
         LazyVStack(alignment: .leading, spacing: 2) {
             HStack { Text(g.title).font(.system(size: 16, weight: .medium)); Spacer(); Text(sum).font(.system(size: 13).monospacedDigit()).foregroundStyle(C.acc2) }
             Text(g.hint).font(.system(size: 11)).foregroundStyle(C.dim).padding(.bottom, 4)
             if g.denied { AccessLine(m: m, text: "macOS does not let this app look in here.") }
             else if g.items.isEmpty { Text("Nothing here.").font(.system(size: 12)).foregroundStyle(C.dim) }
-            ForEach(g.items) { i in Row(m: m, item: i, pick: pick && !i.locked) }
+            ForEach(g.items) { i in Row(m: m, item: i, pick: pick && !i.locked, sized: !counted) }
+            if g.id == "store", !g.items.isEmpty { Button("Open the App Store") { NSWorkspace.shared.open(URL(string: "macappstore://showUpdatesPage")!) }.buttonStyle(Pill(small: true)).padding(.top, 6) }
         }.padding(16).card()
     }
 }
@@ -530,6 +547,10 @@ struct Groups: View {
     let run: () -> Void
     func sub(_ gs: [Group]) -> String {
         if gs.isEmpty { return "Not looked yet." }
+        if page == .updates {
+            let i = gs.filter { $0.id != "store" }.flatMap { $0.items }, now = i.filter { !$0.locked }.count
+            return i.isEmpty ? "No newer version found." : "\(i.count) with a newer version, \(now) can be updated now. An open app is left alone."
+        }
         let n = m.total(page)
         if n == 0 && m.denied(page) { return "Cannot be read yet." }
         guard pick else { return bytes(n) + " found." }
@@ -544,12 +565,12 @@ struct Groups: View {
                 Head(title: page.rawValue, sub: sub(gs))
                 Spacer()
                 Button("Scan again") { m.scan(page) }.buttonStyle(Pill())
-                if pick { Button("Tick all") { m.picked = Disk.tickAll(gs) }.buttonStyle(Pill()).help("Leaves out what is in use, models, and what is not a known cache") }
+                if pick { Button("Tick all") { m.picked = Disk.tickAll(gs) }.buttonStyle(Pill()).help(page == .updates ? "Leaves out what is open or cannot be updated from here" : "Leaves out what is in use, models, and what is not a known cache") }
                 Button(action + (pick && !m.picked.isEmpty ? " (\(m.picked.count))" : ""), action: run).buttonStyle(Pill(main: true)).disabled(m.working || (pick ? m.picked.isEmpty : m.total(page) == 0))
             }
             HalfLine(m: m, page: page)
             ScrollViewReader { r in
-                ScrollView { LazyVStack(alignment: .leading, spacing: 16) { ForEach(gs) { g in GroupCard(m: m, g: g, pick: pick).id(g.id) } }.padding(.bottom, 24) }
+                ScrollView { LazyVStack(alignment: .leading, spacing: 16) { ForEach(gs) { g in GroupCard(m: m, g: g, pick: pick, counted: page == .updates).id(g.id) } }.padding(.bottom, 24) }
                     .onAppear { if !m.focus.isEmpty { let f = m.focus; m.focus = ""; DispatchQueue.main.async { r.scrollTo(f, anchor: .top) } } }
             }
         }.padding(22).id(page)
