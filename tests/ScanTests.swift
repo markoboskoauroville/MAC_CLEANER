@@ -176,6 +176,35 @@ import AppKit
         check("leftovers of apps that are gone", on.isSuperset(of: ["org.gone.app", "group.org.gone.shared", "org.wide.old.plist"]) && on.isDisjoint(with: ["AB12CD34EF.org.wide.userdata", "org.wide.big.helper", "org.wide.big.beta", "Loose Name", "com.apple.thing2"]), "\(on)")
         check("same maker is said", o.first { $0.name == "org.wide.old.plist" }?.hold.isEmpty == false && o.first { $0.name == "org.gone.app" }?.hold == "")
 
+        // Privacy
+        let ch = "Library/Application Support/Google/Chrome/", viv = "Library/Application Support/Vivaldi/Default/", ff = "Library/Application Support/Firefox/Profiles/a.default/"
+        for f in ["History", "History-journal", "Visited Links", "Top Sites", "Cookies", "Login Data", "Web Data", "Bookmarks", "Sessions/Tabs_1"] { file(ch + "Profile 1/" + f, 5000); file(viv + f, 5000) }
+        try! Data("{\"profile\":{\"info_cache\":{\"Profile 1\":{\"name\":\"Work\"}}}}".utf8).write(to: url(ch + "Local State"))
+        file("Library/Caches/Google/Chrome/Profile 1/Cache/x"); file("Library/Caches/Vivaldi/Default/Cache/x"); file("Library/Caches/Vivaldi/Odd/Cookies", 5000)
+        file(ff + "places.sqlite", 5000); file(ff + "cookies.sqlite", 5000); file("Library/Caches/Firefox/Profiles/a.default/cache2/x")
+        file("Library/Safari/History.db", 5000); file("Library/Safari/History.db-wal", 5000); file("Library/Safari/Bookmarks.plist", 5000); file("Library/Caches/com.apple.Safari/x")
+        let sfl = "Library/Application Support/com.apple.sharedfilelist/com.apple.LSSharedFileList."
+        for f in ["RecentDocuments.sfl3", "RecentServers.sfl3", "FavoriteItems.sfl3", "ProjectsItems.sfl3", "ApplicationRecentDocuments/org.x.sfl3"] { file(sfl + f, 500) }
+        let chromeOpen = Disk.Running(ids: ["com.google.Chrome"]), pg = Disk.privacy(chromeOpen), pi = pg.flatMap { $0.items }
+        func inG(_ id: String) -> [Item] { pg.first { $0.id == id }?.items ?? [] }
+        check("only recent lists, not the favourites", Set(inG("recent").map { $0.name }) == ["Recent documents", "Recent servers", "Open Recent menus of the apps"], "\(inG("recent").map { $0.name })")
+        check("each browser has its cache and history", Set(inG("chrome").map { $0.name }) == ["Cache, Work (Profile 1)", "History, Work (Profile 1)"] && inG("safari").count == 2 && inG("vivaldi").count == 3, "\(pi.map { $0.name })")
+        check("an open browser is said and held", inG("chrome").allSatisfy { $0.hold.hasPrefix("open") } && Disk.openBrowsers(pi, chromeOpen).map { $0.id } == ["chrome"] && !inG("vivaldi").contains { $0.hold.hasPrefix("open") })
+        check("a browser without a window counts as open", Disk.openBrowsers(pi, Disk.Running(names: ["Google Chrome"])).map { $0.id } == ["chrome"])
+        check("Firefox history is shown only, it holds the bookmarks", inG("firefox").first { $0.url.lastPathComponent == "places.sqlite" }?.locked == true)
+        check("no row is a cookie, password or bookmark file that may go", !pi.contains { i in !i.locked && ([i.url] + i.also).contains { Disk.isSacred($0.lastPathComponent) } })
+        let pt = Disk.tickAll(pg).map { $0.path }
+        check("Tick all takes caches of closed browsers, no history, no list", !pt.isEmpty && pt.allSatisfy { $0.contains("/Library/Caches/") } && !pt.contains { $0.contains("Google") }, "\(pt)")
+        check("a row counts its helper files", inG("vivaldi").first { $0.name.hasPrefix("History") }.map { $0.size == Disk.size($0.url) + $0.also.reduce(Int64(0)) { $0 + Disk.size($1) } && $0.also.count == 3 } == true)
+        let stray = Item(url: file("Documents/letter", 100), size: 100), cookie = Item(url: url(viv + "Cookies"), size: 1), forced = Item(url: url(viv + "History"), size: 1, also: [url(viv + "Login Data")])
+        let bad1 = Disk.clear([stray, cookie, forced], Disk.Running())
+        check("cookies, passwords and strangers are refused", bad1.done == 0 && bad1.failed.count == 3 && [stray.url, cookie.url, url(viv + "Login Data"), url(viv + "History")].allSatisfy(there), "\(bad1)")
+        let pr1 = Disk.clear(pi, chromeOpen)
+        let stays = ["Cookies", "Login Data", "Web Data", "Bookmarks", "Sessions/Tabs_1"].flatMap { [ch + "Profile 1/" + $0, viv + $0] } + [ch + "Profile 1/History", "Library/Caches/Google/Chrome/Profile 1/Cache/x", "Library/Caches/Vivaldi/Odd/Cookies", ff + "places.sqlite", ff + "cookies.sqlite", "Library/Safari/Bookmarks.plist", sfl + "FavoriteItems.sfl3", sfl + "ProjectsItems.sfl3"]
+        let goes = ["History", "History-journal", "Visited Links", "Top Sites"].map { viv + $0 } + ["Library/Caches/Vivaldi/Default", "Library/Caches/Firefox/Profiles/a.default", "Library/Safari/History.db", "Library/Safari/History.db-wal", "Library/Caches/com.apple.Safari", sfl + "RecentDocuments.sfl3", sfl + "RecentServers.sfl3", sfl + "ApplicationRecentDocuments"]
+        check("clearing leaves cookies, passwords, bookmarks, tabs and the open browser", stays.allSatisfy { there(url($0)) }, "\(stays.filter { !there(url($0)) })")
+        check("clearing takes the rest", goes.allSatisfy { !there(url($0)) } && pr1.done == 8 && pr1.failed.count == 4, "\(goes.filter { there(url($0)) }) \(pr1)")
+
         // Space Lens and programs
         check("Space Lens never offers the folders of the home itself", !Disk.lensMayTrash(url("Library")) && !Disk.lensMayTrash(url("Documents")) && !Disk.lensMayTrash(url("Library/Caches")) && !Disk.lensMayTrash(url("Developer")) && !Disk.lensMayTrash(url(".claude")) && !Disk.lensMayTrash(out) && Disk.lensMayTrash(url("m")) && Disk.lensMayTrash(url("m/plain")))
         func pr(_ id: Int32, _ path: String, _ cpu: Double, _ mem: Int64) -> Sys.Proc { Sys.Proc(id: id, uid: getuid(), cpu: cpu, mem: mem, name: URL(fileURLWithPath: path).lastPathComponent, path: path) }

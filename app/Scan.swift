@@ -1,6 +1,6 @@
 // Scan.swift: what Mac Cleaner looks at and what it may remove. Everything it removes goes to the Trash first (it can be
 // put back), except Empty Trash and the Shredder, which ask and then delete for good. Nothing outside the user's home
-// folder is ever removed, and nothing is removed without a tick and a click.
+// folder is ever removed (the Quick Look pictures are emptied by macOS's own tool), and nothing is removed without a tick and a click.
 import Foundation
 import AppKit
 
@@ -12,7 +12,9 @@ struct Item: Identifiable, Hashable {
     var hold = ""            // why Tick all leaves it out ("in use"); he can still tick it himself
     var locked = false       // shown only: this app never removes it, so there is no tick
     var opened: Date? = nil
-    var name: String { url.lastPathComponent }
+    var title = ""           // a name for people, when the file's own name says little
+    var also: [URL] = []     // files that belong to it and go with it
+    var name: String { title.isEmpty ? url.lastPathComponent : title }
 }
 
 struct Group: Identifiable {
@@ -158,7 +160,7 @@ enum Disk {
         (try? fm.contentsOfDirectory(at: u, includingPropertiesForKeys: nil, options: hidden ? [] : [.skipsHiddenFiles])) ?? []
     }
     typealias Arrive = ([Group]) -> Void
-    struct Cand { let url: URL; var note = "", hold = "", locked = false }
+    struct Cand { let url: URL; var note = "", hold = "", locked = false, title = "", also: [URL] = [] }
     /// a group before it is measured
     struct Draft { let id: String, title: String, hint: String; var min: Int64 = 0; var cands: [Cand]; var denied = false; var always = true }
 
@@ -166,12 +168,13 @@ enum Disk {
     static func fill(_ drafts: [Draft], stop: Stop? = nil, arrive: Arrive? = nil) -> [Group] {
         var at: [(group: Int, cand: Cand)] = []
         for (g, d) in drafts.enumerated() { for c in d.cands { at.append((g, c)) } }
+        let extra = at.map { $0.cand.also.reduce(Int64(0)) { $0 + size($1) } }      // small files: measured at once
         func build(_ sizes: [Int64?]) -> [Group] {
             var items = [[Item]](repeating: [], count: drafts.count)
             for (i, n) in sizes.enumerated() {
-                guard let n, n >= drafts[at[i].group].min else { continue }
+                guard let n, n + extra[i] >= drafts[at[i].group].min else { continue }
                 let c = at[i].cand
-                items[at[i].group].append(Item(url: c.url, size: n, note: c.note, hold: c.hold, locked: c.locked))
+                items[at[i].group].append(Item(url: c.url, size: n + extra[i], note: c.note, hold: c.hold, locked: c.locked, title: c.title, also: c.also))
             }
             var out: [Group] = []
             for (g, d) in drafts.enumerated() where d.always || d.denied || !items[g].isEmpty {
@@ -364,6 +367,145 @@ enum Disk {
             Draft(id: t.path, title: t.path.hasPrefix("/Volumes/") ? "Trash on " + t.pathComponents[2] : "Trash", hint: "Emptying deletes these for good.",
                   cands: list(t).map { Cand(url: $0) }, denied: denied(t), always: t.path == main)
         }, stop: stop, arrive: arrive)
+    }
+
+    // MARK: Privacy
+    struct Browser {
+        enum Kind { case chromium, firefox, safari }
+        let id: String, name: String, bundle: String, data: String, cache: String
+        var kind = Kind.chromium
+        /// open as an app, or as a program without a window
+        func open(_ run: Running) -> Bool { run.ids.contains { $0.lowercased() == bundle.lowercased() } || run.names.contains(name) }
+    }
+    static let browsers = [
+        Browser(id: "safari", name: "Safari", bundle: "com.apple.Safari", data: "Safari", cache: "Caches/com.apple.Safari", kind: .safari),
+        Browser(id: "chrome", name: "Google Chrome", bundle: "com.google.Chrome", data: "Application Support/Google/Chrome", cache: "Caches/Google/Chrome"),
+        Browser(id: "firefox", name: "Firefox", bundle: "org.mozilla.firefox", data: "Application Support/Firefox/Profiles", cache: "Caches/Firefox/Profiles", kind: .firefox),
+        Browser(id: "brave", name: "Brave Browser", bundle: "com.brave.Browser", data: "Application Support/BraveSoftware/Brave-Browser", cache: "Caches/BraveSoftware/Brave-Browser"),
+        Browser(id: "edge", name: "Microsoft Edge", bundle: "com.microsoft.edgemac", data: "Application Support/Microsoft Edge", cache: "Caches/Microsoft Edge"),
+        Browser(id: "vivaldi", name: "Vivaldi", bundle: "com.vivaldi.Vivaldi", data: "Application Support/Vivaldi", cache: "Caches/Vivaldi"),
+        Browser(id: "arc", name: "Arc", bundle: "company.thebrowser.Browser", data: "Application Support/Arc/User Data", cache: "Caches/Arc/User Data"),
+        Browser(id: "opera", name: "Opera", bundle: "com.operasoftware.Opera", data: "Application Support/com.operasoftware.Opera", cache: "Caches/com.operasoftware.Opera"),
+        Browser(id: "chromium", name: "Chromium", bundle: "org.chromium.Chromium", data: "Application Support/Chromium", cache: "Caches/Chromium")]
+    /// the browser a file belongs to
+    static func browser(of u: URL) -> Browser? {
+        browsers.first { b in [b.data, b.cache].contains { u.path == lib($0).path || u.path.hasPrefix(lib($0).path + "/") } }
+    }
+    static func openBrowsers(_ items: [Item], _ run: Running = .now()) -> [Browser] {
+        let ids = Set(items.compactMap { browser(of: $0.url)?.id })
+        return browsers.filter { ids.contains($0.id) && $0.open(run) }
+    }
+    /// history files of the Chromium family: one row takes the file and its helpers. Open tabs (Sessions) are not among them.
+    static let historyHelpers = ["History-journal", "Visited Links", "Top Sites", "Top Sites-journal", "Shortcuts", "Shortcuts-journal"]
+
+    /// Cookies, passwords, form data, bookmarks: this page never removes a file of such a name, nor a folder that holds one.
+    static let sacred = ["cookies", "login data", "web data", "logins", "key3.db", "key4.db", "signons", "formhistory", "bookmarks", "places.sqlite"]
+    static func isSacred(_ name: String) -> Bool { let n = name.lowercased(); return sacred.contains { n.hasPrefix($0) } }
+    static func holdsSacred(_ u: URL) -> Bool {
+        if isSacred(u.lastPathComponent) { return true }
+        guard let path = strdup(u.path) else { return true }
+        defer { free(path) }
+        var argv: [UnsafeMutablePointer<CChar>?] = [path, nil]
+        guard let t = fts_open(&argv, FTS_PHYSICAL | FTS_NOCHDIR, nil) else { return true }
+        defer { fts_close(t) }
+        while let e = fts_read(t) {
+            let info = Int32(e.pointee.fts_info)
+            if info == FTS_DNR || info == FTS_ERR { return true }       // what cannot be looked into is not removed
+            if info != FTS_DP, isSacred(URL(fileURLWithPath: String(cString: e.pointee.fts_path)).lastPathComponent) { return true }
+        }
+        return false
+    }
+
+    static let recentLists: [(file: String, title: String)] = [
+        ("RecentDocuments", "Recent documents"), ("RecentApplications", "Recent applications"), ("RecentServers", "Recent servers"),
+        ("RecentHosts", "Recent computers"), ("ApplicationRecentDocuments", "Open Recent menus of the apps")]
+    static var recentFolder: URL { lib("Application Support/com.apple.sharedfilelist") }
+    /// macOS keeps the Quick Look pictures outside the home folder; only its own tool empties them
+    static var quickLook: URL? {
+        if testHome != nil { return nil }
+        var b = [CChar](repeating: 0, count: Int(PATH_MAX))
+        guard confstr(_CS_DARWIN_USER_CACHE_DIR, &b, b.count) > 0 else { return nil }
+        let dir = URL(fileURLWithPath: String(cString: b), isDirectory: true)
+        return ["com.apple.quicklook.ThumbnailsAgent/com.apple.QuickLook.thumbnailcache", "com.apple.QuickLook.thumbnailcache"]
+            .map { dir.appendingPathComponent($0) }.first { fm.fileExists(atPath: $0.path) }
+    }
+
+    static func privacy(_ run: Running = .now(), stop: Stop? = nil, arrive: Arrive? = nil) -> [Group] {
+        func present(_ u: URL) -> Bool { fm.fileExists(atPath: u.path) }
+        func folders(_ u: URL) -> [URL] { list(u, hidden: false).filter { var d: ObjCBool = false; return fm.fileExists(atPath: $0.path, isDirectory: &d) && d.boolValue } }
+        var d: [Draft] = []
+        let files = list(recentFolder)
+        let recent = recentLists.flatMap { r in
+            files.filter { $0.deletingPathExtension().lastPathComponent == "com.apple.LSSharedFileList." + r.file || $0.lastPathComponent == "com.apple.LSSharedFileList." + r.file }
+                .map { Cand(url: $0, note: r.file == "ApplicationRecentDocuments" ? "one list for each app" : "a list in the Apple menu or the Finder", hold: "your list: look first", title: r.title) }
+        }
+        d.append(Draft(id: "recent", title: "Recent items", hint: "Lists of what you opened last. Only the lists go, never the documents. Finder favourites are not touched.", cands: recent, denied: denied(recentFolder)))
+        if let q = quickLook {
+            d.append(Draft(id: "quicklook", title: "Quick Look pictures", hint: "Small pictures of files you looked at, also of files that are gone. macOS empties them itself, not through the Trash, and makes them again when needed.",
+                           cands: [Cand(url: q, note: "emptied by macOS, cannot be put back", title: "Thumbnail cache")]))
+        }
+        for b in browsers {
+            let data = lib(b.data), cache = lib(b.cache), busy = b.open(run) ? "open: it has to quit first" : ""
+            var c: [Cand] = [], hint = "Cookies, passwords and bookmarks are never touched."
+            let no = denied(data) || denied(cache)
+            func held(_ s: String) -> String { busy.isEmpty ? s : busy }
+            switch b.kind {
+            case .chromium:
+                let names = profileNames(data)
+                func who(_ dir: String) -> String { names[dir].map { "\($0) (\(dir))" } ?? dir }
+                c += folders(cache).map { Cand(url: $0, note: "made again while you browse", hold: busy, title: "Cache, " + who($0.lastPathComponent)) }
+                for p in [data] + folders(data) where present(p.appendingPathComponent("History")) {
+                    c.append(Cand(url: p.appendingPathComponent("History"), note: "pages visited, list of downloads, addresses suggested while typing", hold: held("your history: look first"),
+                                  title: "History, " + (p == data ? b.name : who(p.lastPathComponent)), also: historyHelpers.map { p.appendingPathComponent($0) }.filter(present)))
+                }
+                hint += " With sync on, history can come back from the account."
+            case .firefox:
+                c += folders(cache).map { Cand(url: $0, note: "made again while you browse", hold: busy, title: "Cache, " + $0.lastPathComponent) }
+                c += folders(data).map { $0.appendingPathComponent("places.sqlite") }.filter(present).map {
+                    Cand(url: $0, note: "shown only: Firefox keeps the bookmarks in the same file. Clear the history inside Firefox.", locked: true, title: "History and bookmarks, " + $0.deletingLastPathComponent().lastPathComponent)
+                }
+            case .safari:
+                if present(cache), !denied(cache) { c.append(Cand(url: cache, note: "made again while you browse", hold: busy, title: "Cache")) }
+                let h = data.appendingPathComponent("History.db")
+                if present(h) {
+                    c.append(Cand(url: h, note: "pages visited", hold: held("your history: look first"), title: "History", also: ["History.db-wal", "History.db-shm", "History.db-lock"].map { data.appendingPathComponent($0) }.filter(present)))
+                }
+                hint += " With iCloud on, history can come back from the account."
+            }
+            d.append(Draft(id: b.id, title: b.name, hint: hint, min: 1, cands: c, denied: no, always: false))
+        }
+        return fill(d, stop: stop, arrive: arrive)
+    }
+    /// the names people gave to their profiles
+    static func profileNames(_ data: URL) -> [String: String] {
+        guard let f = try? Data(contentsOf: data.appendingPathComponent("Local State")), let o = try? JSONSerialization.jsonObject(with: f) as? [String: Any],
+              let all = (o["profile"] as? [String: Any])?["info_cache"] as? [String: [String: Any]] else { return [:] }
+        return all.compactMapValues { $0["name"] as? String }
+    }
+    /// The Privacy page's way out. Looks again at the moment of removal: an open browser keeps its files, and nothing that is or
+    /// holds cookies, passwords or bookmarks goes.
+    static func clear(_ items: [Item], _ run: Running = .now()) -> Result {
+        var r = Result(), lists = false
+        for i in items {
+            if i.locked { r.failed.append(i.name + " (shown only)"); continue }
+            if let q = quickLook, i.url == q {
+                let before = size(q), a = Sys.run("/usr/bin/qlmanage", ["-r", "cache"]), after = size(q)
+                if a.status == 0 { r.done += 1; r.bytes += Swift.max(0, before - after); r.notes.append("Quick Look pictures: \(bytes(before)) before, \(bytes(after)) after") }
+                else { r.failed.append(i.name + ": " + a.out.trimmingCharacters(in: .whitespacesAndNewlines)) }
+                continue
+            }
+            let b = browser(of: i.url), list = i.url.deletingLastPathComponent().path == recentFolder.path && i.url.lastPathComponent.contains("Recent")
+            guard b != nil || list else { r.failed.append(i.name + " (not a thing of this page)"); continue }
+            if let b, b.open(run) { r.failed.append("\(i.name): \(b.name) is open"); continue }
+            if ([i.url] + i.also).contains(where: { holdsSacred($0) }) { r.failed.append(i.name + ": holds cookies, passwords or bookmarks, left alone"); continue }
+            // the helpers first: when one of them fails the main file, and with it the row, is still there
+            let t = toTrash(i.also + [i.url])
+            r.bytes += t.bytes; r.failed += t.failed; r.notes += t.notes
+            if t.failed.isEmpty { r.done += 1; lists = lists || list }
+        }
+        // the lists also live in the memory of their keeper; macOS starts it again by itself
+        if lists && testHome == nil { _ = Sys.run("/usr/bin/killall", ["sharedfilelistd"]) }
+        return r
     }
 
     // MARK: Large & Old Files

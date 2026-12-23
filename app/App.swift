@@ -4,24 +4,24 @@
 import SwiftUI
 import AppKit
 
-let VERSION = 3
+let VERSION = 4
 let APP_NAME = "Mac Cleaner (Mantra)"
 
 enum Page: String, CaseIterable, Identifiable {
-    case smart = "Smart Scan", junk = "System Junk", mail = "Mail Attachments", trash = "Trash Bins"
+    case smart = "Smart Scan", junk = "System Junk", mail = "Mail Attachments", trash = "Trash Bins", privacy = "Privacy"
     case optimize = "Optimization", maintain = "Maintenance"
     case uninstall = "Uninstaller", ext = "Extensions"
     case lens = "Space Lens", large = "Large & Old Files", shred = "Shredder"
     var id: String { rawValue }
     var icon: String {
         switch self {
-        case .smart: return "sparkles"; case .junk: return "internaldrive"; case .mail: return "envelope"; case .trash: return "trash"
+        case .smart: return "sparkles"; case .junk: return "internaldrive"; case .mail: return "envelope"; case .trash: return "trash"; case .privacy: return "hand.raised"
         case .optimize: return "slider.horizontal.3"; case .maintain: return "wrench.and.screwdriver"
         case .uninstall: return "app.badge.checkmark"; case .ext: return "puzzlepiece.extension"
         case .lens: return "circle.grid.cross"; case .large: return "doc.badge.clock"; case .shred: return "scissors"
         }
     }
-    static let sections: [(String, [Page])] = [("", [.smart]), ("Cleanup", [.junk, .mail, .trash]), ("Speed", [.optimize, .maintain]),
+    static let sections: [(String, [Page])] = [("", [.smart]), ("Cleanup", [.junk, .mail, .trash, .privacy]), ("Speed", [.optimize, .maintain]),
                                                ("Applications", [.uninstall, .ext]), ("Files", [.lens, .large, .shred])]
 }
 
@@ -97,6 +97,7 @@ final class Model: ObservableObject {
         case .junk: lookGroups("Looking for junk…", p) { Disk.junk(stop: $0, arrive: $1) }
         case .mail: lookGroups("Looking at Mail downloads…", p) { stop, _ in Disk.mail(stop: stop) }
         case .trash: lookGroups("Looking into the Trash…", p) { Disk.trash(stop: $0, arrive: $1) }
+        case .privacy: lookGroups("Looking at lists, caches and history…", p) { Disk.privacy(stop: $0, arrive: $1) }
         case .ext: lookGroups("Listing extensions…", p) { Disk.extensions(stop: $0, arrive: $1) }
         case .large:
             look("Looking for large files…", [p]) { stop, put in
@@ -134,7 +135,7 @@ final class Model: ObservableObject {
     func needsScan(_ p: Page) -> Bool {
         if jobs.running.contains(where: { $0.pages.contains(p.rawValue) }) { return false }
         switch p {
-        case .junk, .mail, .trash, .ext: return groups[p] == nil
+        case .junk, .mail, .trash, .privacy, .ext: return groups[p] == nil
         case .large: return large.isEmpty
         case .uninstall: return apps.isEmpty
         case .lens: return lens.isEmpty
@@ -182,6 +183,38 @@ final class Model: ObservableObject {
         let warn = held.isEmpty ? "" : "\n\nLook again at these:\n" + held.prefix(12).map { "\($0.name): \($0.hold)" }.joined(separator: "\n") + (held.count > 12 ? "\nand \(held.count - 12) more" : "")
         guard ask("Move \(u.count) item\(u.count == 1 ? "" : "s") to the Trash?", "They can be put back from the Trash until it is emptied." + warn, "Move to Trash") else { return }
         bg("Moving to the Trash…") { let r = Disk.toTrash(u); DispatchQueue.main.async { self.picked.subtract(u); self.report("Moved to the Trash", r); self.scan(p) } }
+    }
+    /// Privacy: a browser that is open quits first, or nothing of this happens
+    func clearPicked() {
+        guard !working else { return }
+        prune()
+        let items = onPage.filter { picked.contains($0.url) }; guard !items.isEmpty else { return }
+        func go() {
+            let look = items.filter { $0.hold.contains("look first") || $0.title.hasPrefix("History") }
+            let warn = look.isEmpty ? "" : "\n\nLook again at these:\n" + look.prefix(12).map { $0.name }.joined(separator: "\n") + (look.count > 12 ? "\nand \(look.count - 12) more" : "")
+            let ql = items.contains { $0.url == Disk.quickLook } ? " The Quick Look pictures are emptied by macOS and cannot be put back." : ""
+            guard ask("Clear \(items.count) item\(items.count == 1 ? "" : "s")?", "They go to the Trash and can be put back until it is emptied." + ql + " Cookies, passwords and bookmarks stay." + warn, "Clear") else { return }
+            bg("Clearing…") { let r = Disk.clear(items); DispatchQueue.main.async { self.picked.subtract(items.map { $0.url }); self.report("Privacy", r); self.scan(.privacy) } }
+        }
+        var open: [Disk.Browser] = []
+        bg("Looking which browsers are open…") {
+            open = Disk.openBrowsers(items)
+            DispatchQueue.main.async { self.quitBrowsers(open, then: go) }
+        }
+    }
+    private func quitBrowsers(_ list: [Disk.Browser], then go: @escaping () -> Void) {
+        if list.isEmpty { go(); return }
+        let names = list.map { $0.name }.joined(separator: ", ")
+        guard ask("\(names) \(list.count == 1 ? "is" : "are") open", "A browser has to be closed before its cache or history can go. All its windows close. Finish what you are writing in it first.", "Quit \(list.count == 1 ? "it" : "them")") else { return }
+        func apps() -> [NSRunningApplication] { NSWorkspace.shared.runningApplications.filter { a in !a.isTerminated && list.contains { $0.bundle == a.bundleIdentifier } } }
+        apps().forEach { $0.terminate() }
+        let j = jobs.start("Waiting for \(names) to quit…", pages: ["quit"], mayCancel: false); state()
+        func wait(_ k: Int) {
+            if apps().isEmpty { jobs.end(j); state(); go() }
+            else if k == 0 { jobs.end(j); state(); report("Privacy", Disk.Result(failed: [names + " did not quit; nothing was cleared"])) }
+            else { DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) { wait(k - 1) } }
+        }
+        wait(40)
     }
     /// one row of Space Lens
     func trashFromLens(_ i: Item) {
@@ -395,6 +428,7 @@ struct Root: View {
         case .junk: Groups(m: m, page: .junk, action: "Move to Trash") { m.trashPicked(then: .junk) }
         case .mail: Groups(m: m, page: .mail, action: "Move to Trash") { m.trashPicked(then: .mail) }
         case .trash: Groups(m: m, page: .trash, action: "Empty Trash", pick: false) { m.emptyTrash() }
+        case .privacy: Groups(m: m, page: .privacy, action: "Clear") { m.clearPicked() }
         case .ext: Groups(m: m, page: .ext, action: "Move to Trash") { m.trashPicked(then: .ext) }
         case .optimize: Optimize(m: m)
         case .maintain: Maintain(m: m)
