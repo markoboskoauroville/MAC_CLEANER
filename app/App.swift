@@ -36,7 +36,13 @@ final class Model: ObservableObject {
     @Published var health = Sys.Health()
     @Published var procs: [Sys.Proc] = []
     @Published var message = ""
-    struct Done: Identifiable { let id = UUID(), at = Date(); let what: String, done: Int, bytes: Int64, failed: [String], notes: [String] }
+    struct Done: Identifiable { let id = UUID(), at = Date(); let what: String, done: Int, bytes: Int64, failed: [String], notes: [String]
+        var line: String {
+            let time: String = at.formatted(date: .omitted, time: .standard)
+            let size: String = bytes > 0 ? ", " + MacCleanerBytes(bytes) : ""
+            return "\(time)  \(what): \(done) done\(size)"
+        }
+    }
     @Published var log: [Done] = []          // what was done since the app opened, newest first
     @Published var access = true             // Full Disk Access
     @Published var lensPath: URL = Disk.home
@@ -147,6 +153,9 @@ final class Model: ObservableObject {
     }
 }
 
+/// `bytes` is also the name of a number in Done
+func MacCleanerBytes(_ n: Int64) -> String { bytes(n) }
+
 struct C {
     static let bg = Color(red: 0.06, green: 0.07, blue: 0.085), side = Color(red: 0.085, green: 0.095, blue: 0.115), card = Color(red: 0.11, green: 0.12, blue: 0.145)
     static let acc = Color(red: 0.25, green: 0.78, blue: 0.62), dim = Color.white.opacity(0.55), faint = Color.white.opacity(0.3)
@@ -233,9 +242,9 @@ struct DoneButton: View {
                     VStack(alignment: .leading, spacing: 12) {
                         ForEach(m.log) { d in
                             VStack(alignment: .leading, spacing: 3) {
-                                Text(d.at.formatted(date: .omitted, time: .standard) + "  " + d.what + ": \(d.done) done" + (d.bytes > 0 ? ", " + bytes(d.bytes) : "")).font(.system(size: 12, weight: .semibold))
-                                ForEach(Array(d.failed.enumerated()), id: \.offset) { Text("Not done: " + $0.element).font(.system(size: 12)).foregroundStyle(.orange) }
-                                ForEach(Array(d.notes.enumerated()), id: \.offset) { Text($0.element).font(.system(size: 12)).foregroundStyle(.secondary) }
+                                Text(d.line).font(.system(size: 12, weight: .semibold))
+                                ForEach(d.failed, id: \.self) { (f: String) in Text("Not done: " + f).font(.system(size: 12)).foregroundStyle(Color.orange) }
+                                ForEach(d.notes, id: \.self) { (n: String) in Text(n).font(.system(size: 12)).foregroundStyle(Color.secondary) }
                             }.frame(maxWidth: .infinity, alignment: .leading)
                         }
                     }.textSelection(.enabled).padding(14)
@@ -284,11 +293,18 @@ struct Groups: View {
     let page: Page, action: String
     var pick = true
     let run: () -> Void
+    func sub(_ gs: [Group]) -> String {
+        if gs.isEmpty { return "Not looked yet." }
+        let n = m.total(page)
+        if n == 0 && m.denied(page) { return "Cannot be read yet." }
+        return bytes(n) + " found" + (pick ? ". Tick what may go." : ".")
+    }
+    func sum(_ g: Group) -> String { g.denied && g.total == 0 ? "needs Full Disk Access" : bytes(g.total) }
     var body: some View {
         let gs = m.groups[page] ?? []
         VStack(alignment: .leading, spacing: 0) {
             HStack(alignment: .top) {
-                Head(title: page.rawValue, sub: gs.isEmpty ? "Not looked yet." : (m.denied(page) && m.total(page) == 0 ? "Cannot be read yet." : "\(bytes(m.total(page))) found" + (pick ? ". Tick what may go." : ".")))
+                Head(title: page.rawValue, sub: sub(gs))
                 Spacer()
                 Button("Scan again") { m.scan(page) }
                 if pick { Button("Tick all") { m.picked = Disk.tickAll(gs) }.help("Leaves out what is in use, models, and what is not a known cache") }
@@ -298,7 +314,7 @@ struct Groups: View {
                 VStack(alignment: .leading, spacing: 10) {
                     ForEach(gs) { g in
                         VStack(alignment: .leading, spacing: 2) {
-                            HStack { Text(g.title).font(.system(size: 14, weight: .semibold)); Spacer(); Text(g.denied && g.total == 0 ? "needs Full Disk Access" : bytes(g.total)).font(.system(size: 13).monospacedDigit()).foregroundStyle(g.denied ? .orange : C.acc) }
+                            HStack { Text(g.title).font(.system(size: 14, weight: .semibold)); Spacer(); Text(sum(g)).font(.system(size: 13).monospacedDigit()).foregroundStyle(g.denied ? Color.orange : C.acc) }
                             Text(g.hint).font(.system(size: 11)).foregroundStyle(C.faint)
                             if g.denied { AccessLine(m: m, text: "macOS does not let this app look in here.") }
                             else if g.items.isEmpty { Text("Nothing here.").font(.system(size: 12)).foregroundStyle(C.faint).padding(.top, 4) }
@@ -313,6 +329,11 @@ struct Groups: View {
 
 struct Smart: View {
     @ObservedObject var m: Model
+    func found(_ p: Page) -> String {
+        if m.groups[p] == nil { return "press Scan" }
+        let n = m.total(p)
+        return n == 0 && m.denied(p) ? "needs access" : bytes(n)
+    }
     func tile(_ t: String, _ v: String, _ s: String) -> some View {
         VStack(alignment: .leading, spacing: 4) { Text(t).font(.system(size: 12)).foregroundStyle(C.dim); Text(v).font(.system(size: 22, weight: .semibold)); Text(s).font(.system(size: 11)).foregroundStyle(C.faint) }
             .frame(maxWidth: .infinity, alignment: .leading).padding(14).background(C.card, in: RoundedRectangle(cornerRadius: 10))
@@ -337,7 +358,7 @@ struct Smart: View {
                     Button { m.page = p } label: {
                         VStack(alignment: .leading, spacing: 4) {
                             HStack { Image(systemName: p.icon); Text(p.rawValue).font(.system(size: 13, weight: .medium)); Spacer() }
-                            Text(m.groups[p] == nil ? "press Scan" : m.denied(p) && m.total(p) == 0 ? "needs access" : bytes(m.total(p))).font(.system(size: 22, weight: .semibold)).foregroundStyle(m.groups[p] == nil ? C.faint : C.acc)
+                            Text(found(p)).font(.system(size: 22, weight: .semibold)).foregroundStyle(m.groups[p] == nil ? C.faint : C.acc)
                             Text("Review").font(.system(size: 11)).foregroundStyle(C.faint)
                         }.frame(maxWidth: .infinity, alignment: .leading).padding(14).background(C.card, in: RoundedRectangle(cornerRadius: 10)).contentShape(Rectangle())
                     }.buttonStyle(.plain)
@@ -460,9 +481,10 @@ struct Large: View {
     @State private var oldest = false
     var body: some View {
         let list = Disk.show(m.large, min: min, months: months, oldestFirst: oldest)
+        let sum: Int64 = list.reduce(0) { $0 + $1.size }
         VStack(alignment: .leading, spacing: 0) {
             HStack(alignment: .top) {
-                Head(title: "Large & Old Files", sub: "\(list.count) shown, \(bytes(list.reduce(0) { $0 + $1.size })). Your home folder without the Library; a photo library or a project counts as one thing.")
+                Head(title: "Large & Old Files", sub: "\(list.count) shown, \(bytes(sum)). Your home folder without the Library; a photo library or a project counts as one thing.")
                 Spacer(); Button("Scan again") { m.scan(.large) }
                 Button("Move to Trash" + (m.picked.isEmpty ? "" : " (\(m.picked.count))")) { m.trashPicked(then: .large) }.buttonStyle(.borderedProminent).tint(C.acc).disabled(m.picked.isEmpty)
             }
