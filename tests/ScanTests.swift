@@ -272,6 +272,15 @@ import AppKit
         // numbers and tools
         check("memory is 16 GB", memory(17_179_869_184).hasPrefix("16"), memory(17_179_869_184))
         check("swap is read", Sys.swapBytes("total = 9216.00M  used = 7958.00M  free = 1258.00M") == 7958 * 1_048_576)
+        // the menu-bar monitor
+        func pulse(_ gb: Double, _ pct: Int, _ pressure: Int, _ load: Double) -> Sys.Pulse { Sys.Pulse(diskFree: Int64(gb * 1e9), diskTotal: 994_000_000_000, memFreePct: pct, pressure: pressure, load: load, cores: 10) }
+        check("the menu bar says disk, memory, load", pulse(464.9, 53, 1, 3.24).words == "464 GB 53% 3.2" && pulse(1240, 7, 1, 41.6).words == "1.2 TB 7% 42", pulse(464.9, 53, 1, 3.24).words + " / " + pulse(1240, 7, 1, 41.6).words)
+        let states = [pulse(464, 53, 1, 3), pulse(464, 53, 1, 27), pulse(20, 53, 1, 27), pulse(464, 9, 2, 27), pulse(5, 9, 2, 3), pulse(5, 2, 4, 3)].map { $0.state }
+        check("the worst thing is named first", states == ["CALM", "BUSY", "DISK LOW", "MEMORY TIGHT", "DISK FULL", "MEMORY FULL"], "\(states)")
+        let now = Sys.pulse(), said = Sys.sh("memory_pressure | tail -1")
+        let pct = said.range(of: #"\d+(?=%)"#, options: .regularExpression).flatMap { Int(said[$0]) } ?? -100
+        check("memory is what memory_pressure says", abs(now.memFreePct - pct) <= 5, "\(now.memFreePct) and \(pct)")
+        check("this machine's own reading", now.diskFree > 0 && now.diskFree < now.diskTotal && [1, 2, 4].contains(now.pressure) && now.load > 0 && now.cores > 0, "\(now)")
         check("much error output does not hang", Sys.sh("head -c 300000 /dev/zero | tr '\\0' x 1>&2").count == 300_000)
         check("both forms of Launch Services", Sys.launchServicesCommand(help: "-kill Reset").contains("-kill") && !Sys.launchServicesCommand(help: "-gc").contains("-kill"))
         if getenv("CI") != nil {      // a machine that is thrown away

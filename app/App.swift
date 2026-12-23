@@ -4,7 +4,7 @@
 import SwiftUI
 import AppKit
 
-let VERSION = 5
+let VERSION = 6
 let APP_NAME = "Mac Cleaner (Mantra)"
 
 enum Page: String, CaseIterable, Identifiable {
@@ -397,6 +397,7 @@ extension View {
 
 struct Root: View {
     @StateObject var m = Model()
+    @Environment(\.openWindow) private var openWindow
     var body: some View {
         VStack(spacing: 0) {
             HStack(spacing: 10) {
@@ -405,7 +406,7 @@ struct Root: View {
                 if !m.busy.isEmpty { ProgressView().controlSize(.small); Text(m.busy).font(.system(size: 12)).foregroundStyle(C.dim) }
                 if m.canCancel { Button("Cancel") { m.cancel() }.buttonStyle(Pill(small: true)).keyboardShortcut(.cancelAction) }
                 Spacer()
-                GearButton { Button("Check for an update") { Updater.checkAtStart(delay: 0, manual: true) } }
+                GearButton { MonitorSwitch(); Button("Check for an update") { Updater.checkAtStart(delay: 0, manual: true) } }
                 QuitX()
             }.padding(.horizontal, 12).padding(.vertical, 7)
             HStack(spacing: 0) {
@@ -433,6 +434,7 @@ struct Root: View {
         }
         .background { ZStack { C.bg; Honeycomb() } }.foregroundStyle(C.ink).tint(C.acc).preferredColorScheme(.dark).frame(minWidth: 980, minHeight: 640)
         .onAppear {
+            MenuMonitor.openWindow = { openWindow(id: "main") }
             DispatchQueue.global().async { let h = Sys.health(), a = Disk.fullAccess; DispatchQueue.main.async { m.health = h; m.access = a } }
         }
     }
@@ -899,7 +901,7 @@ struct Shred: View {
 }
 
 final class AppDelegate: NSObject, NSApplicationDelegate {
-    func applicationDidFinishLaunching(_ n: Notification) { Updater.checkAtStart() }
+    func applicationDidFinishLaunching(_ n: Notification) { Updater.checkAtStart(); MenuMonitor.shared.set(UserDefaults.standard.bool(forKey: MenuMonitor.key)) }
     func applicationShouldTerminateAfterLastWindowClosed(_ s: NSApplication) -> Bool { false }
 }
 

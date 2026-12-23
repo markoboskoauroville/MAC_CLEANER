@@ -861,12 +861,50 @@ enum Sys {
             h.diskTotal = Int64(v.volumeTotalCapacity ?? 0); h.diskFree = v.volumeAvailableCapacityForImportantUsage ?? 0
         }
         h.memTotal = Int64(ProcessInfo.processInfo.physicalMemory)
-        let mp = sh("memory_pressure | tail -1")
-        if let r = mp.range(of: #"(\d+)%"#, options: .regularExpression) { h.memFreePct = Int(mp[r].dropLast()) ?? 0 }
+        h.memFreePct = number("kern.memorystatus_level") ?? 0      // the percentage `memory_pressure` prints
         h.swapUsed = swapBytes(sh("sysctl -n vm.swapusage"))
         var l = [Double](repeating: 0, count: 3); getloadavg(&l, 3); h.load = String(format: "%.1f", l[0])
         let up = Int(ProcessInfo.processInfo.systemUptime); h.uptime = up >= 86400 ? "\(up / 86400) d \(up % 86400 / 3600) h" : "\(up / 3600) h \(up % 3600 / 60) min"
         return h
+    }
+    static func number(_ name: String) -> Int? {
+        var v: Int32 = 0, n = MemoryLayout<Int32>.size
+        return sysctlbyname(name, &v, &n, nil, 0) == 0 ? Int(v) : nil
+    }
+
+    /// what the menu bar shows: cheap enough to be read every few seconds, no other program is started
+    struct Pulse {
+        enum Level { case good, busy, bad }
+        var diskFree: Int64, diskTotal: Int64, memFreePct: Int
+        var pressure: Int            // macOS's own word for it: 1 normal, 2 warning, 4 critical
+        var load: Double, cores: Int
+        /// "464 GB 53% 27": free disk, free memory, load
+        var words: String {
+            let gb = Double(diskFree) / 1e9
+            return (gb >= 1000 ? String(format: "%.1f TB", gb / 1000) : "\(Int(gb)) GB") + " \(memFreePct)% " + String(format: load < 9.95 ? "%.1f" : "%.0f", load)
+        }
+        /// the worst thing first
+        private var verdict: (String, Level) {
+            if pressure >= 4 { return ("MEMORY FULL", .bad) }
+            if diskFree < 10_000_000_000 { return ("DISK FULL", .bad) }
+            if pressure >= 2 { return ("MEMORY TIGHT", .busy) }
+            if diskFree < 25_000_000_000 { return ("DISK LOW", .busy) }
+            return load >= Double(cores) ? ("BUSY", .busy) : ("CALM", .good)
+        }
+        var state: String { verdict.0 }
+        var level: Level { verdict.1 }
+        var lines: [String] {
+            ["Disk: \(bytes(diskFree)) free of \(bytes(diskTotal))",
+             "Memory: \(memFreePct)% free, pressure " + (pressure >= 4 ? "critical" : pressure >= 2 ? "high" : "normal"),
+             "Load: " + String(format: "%.1f", load) + " (under \(cores) is calm)"]
+        }
+    }
+    static func pulse() -> Pulse {
+        // a fresh URL each time: a URL remembers the values it was asked for
+        let v = try? URL(fileURLWithPath: Disk.home.path).resourceValues(forKeys: [.volumeTotalCapacityKey, .volumeAvailableCapacityForImportantUsageKey])
+        var l = [Double](repeating: 0, count: 3); getloadavg(&l, 3)
+        return Pulse(diskFree: v?.volumeAvailableCapacityForImportantUsage ?? 0, diskTotal: Int64(v?.volumeTotalCapacity ?? 0), memFreePct: number("kern.memorystatus_level") ?? 0,
+                     pressure: number("kern.memorystatus_vm_pressure_level") ?? 1, load: l[0], cores: ProcessInfo.processInfo.activeProcessorCount)
     }
 }
 
