@@ -201,7 +201,8 @@ enum Disk {
     static func lensMayTrash(_ u: URL) -> Bool {
         guard inHome(u) else { return false }
         let up = real(u.deletingLastPathComponent().path), h = real(home.path)
-        if up == h { return !["Library", "Desktop", "Documents", "Downloads", "Movies", "Music", "Pictures", "Public", "Applications", ".Trash"].contains(u.lastPathComponent) }
+        // his work, and the hidden folders where programs keep settings and keys, are opened and looked into, not thrown away whole
+        if up == h { return !u.lastPathComponent.hasPrefix(".") && !["Developer", "Library", "Desktop", "Documents", "Downloads", "Movies", "Music", "Pictures", "Public", "Applications", ".Trash"].contains(u.lastPathComponent) }
         return up != h + "/Library" && up != h + "/.Trash"
     }
 
@@ -493,6 +494,8 @@ enum Disk {
             if stop?.on == true { break }
             let n = identifier(u.lastPathComponent)
             guard n.range(of: #"^[a-z]{2,12}(\.[a-z0-9_-]+){2,}$"#, options: .regularExpression) != nil, !n.hasPrefix("com.apple."), !lives(n) else { continue }
+            // a group container is shared by the apps of one maker: while one of them is here it is in use (djay's own library)
+            if makers.contains(maker(n)) && u.deletingLastPathComponent().lastPathComponent == "Group Containers" { continue }
             c.append(Cand(url: u, hold: makers.contains(maker(n)) ? "same maker as an installed app" : ""))
         }
         return fill([Draft(id: "orphans", title: "Leftovers", hint: "No app with this identifier was found on this Mac. A plug-in or a small tool may still use it: look before you tick.", cands: c)], stop: stop, arrive: arrive)

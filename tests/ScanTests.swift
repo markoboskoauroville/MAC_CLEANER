@@ -171,13 +171,13 @@ import AppKit
         let w = Set(Disk.leftovers(of: big).map { $0.url.path.replacingOccurrences(of: Disk.home.path + "/", with: "") })
         let want = Set(its.map { $0.hasSuffix("/x") ? String($0.dropLast(2)) : $0 } + ["Library/LaunchAgents/one.plist"])
         check("leftovers by identifier, not those of another app", w == want, "\(w.symmetricDifference(want))")
-        file("Library/Application Support/org.gone.app/x", 100); file("Library/Preferences/org.wide.old.plist", 100); file("Library/Application Support/Loose Name/x", 100); file("Library/Caches/com.apple.thing2/x", 100)
+        file("Library/Application Support/org.gone.app/x", 100); file("Library/Preferences/org.wide.old.plist", 100); file("Library/Group Containers/AB12CD34EF.org.wide.userdata/x", 100); file("Library/Group Containers/group.org.gone.shared/x", 100); file("Library/Application Support/Loose Name/x", 100); file("Library/Caches/com.apple.thing2/x", 100)
         let o = Disk.orphans(Disk.Running())[0].items, on = Set(o.map { $0.name })
-        check("leftovers of apps that are gone", on.isSuperset(of: ["org.gone.app", "org.wide.old.plist"]) && on.isDisjoint(with: ["org.wide.big.helper", "org.wide.big.beta", "Loose Name", "com.apple.thing2"]), "\(on)")
+        check("leftovers of apps that are gone", on.isSuperset(of: ["org.gone.app", "group.org.gone.shared", "org.wide.old.plist"]) && on.isDisjoint(with: ["AB12CD34EF.org.wide.userdata", "org.wide.big.helper", "org.wide.big.beta", "Loose Name", "com.apple.thing2"]), "\(on)")
         check("same maker is said", o.first { $0.name == "org.wide.old.plist" }?.hold.isEmpty == false && o.first { $0.name == "org.gone.app" }?.hold == "")
 
         // Space Lens and programs
-        check("Space Lens never offers the folders of the home itself", !Disk.lensMayTrash(url("Library")) && !Disk.lensMayTrash(url("Documents")) && !Disk.lensMayTrash(url("Library/Caches")) && !Disk.lensMayTrash(out) && Disk.lensMayTrash(url("m")) && Disk.lensMayTrash(url("m/plain")))
+        check("Space Lens never offers the folders of the home itself", !Disk.lensMayTrash(url("Library")) && !Disk.lensMayTrash(url("Documents")) && !Disk.lensMayTrash(url("Library/Caches")) && !Disk.lensMayTrash(url("Developer")) && !Disk.lensMayTrash(url(".claude")) && !Disk.lensMayTrash(out) && Disk.lensMayTrash(url("m")) && Disk.lensMayTrash(url("m/plain")))
         func pr(_ id: Int32, _ path: String, _ cpu: Double, _ mem: Int64) -> Sys.Proc { Sys.Proc(id: id, uid: getuid(), cpu: cpu, mem: mem, name: URL(fileURLWithPath: path).lastPathComponent, path: path) }
         let c = "/Applications/Google Chrome.app/Contents/", ps = [pr(901, c + "MacOS/Google Chrome", 5, 10), pr(902, c + "Frameworks/H.app/Contents/MacOS/H", 20, 20), pr(903, "/opt/node", 22, 5), pr(904, "node", 1, 1)]
         let byCPU = Sys.programs(ps, byMemory: false), byMem = Sys.programs(ps + [pr(905, "/opt/big", 0, 99)], byMemory: true)

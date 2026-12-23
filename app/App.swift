@@ -555,7 +555,7 @@ struct Smart: View {
                 tile("Load", h.load, "programs waiting for the processor (under \(ProcessInfo.processInfo.activeProcessorCount) is calm)")
                 tile("Awake for", h.uptime, "a restart clears memory and swap")
             }.fixedSize(horizontal: false, vertical: true)
-            HStack(spacing: 12) {
+            HStack(spacing: 14) {
                 ForEach([Page.junk, .mail, .trash]) { p in
                     Button { m.go(p) } label: {
                         VStack(alignment: .leading, spacing: 4) {
