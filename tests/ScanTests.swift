@@ -94,6 +94,18 @@ import AppKit
         chmod(url("Applications").path, 0o555); let no = Disk.uninstall(a, leftovers: left); chmod(url("Applications").path, 0o755)
         check("app stays, then its settings stay", no.done == 0 && there(a) && there(url("Library/Preferences/org.example.testone.plist")), "\(no)")
         let two = url("Applications/Copy.app"); try! fm.copyItem(at: a, to: two); check("a second copy is seen", Disk.twin(of: a) != nil); try! fm.removeItem(at: two)
+        // an app owned by root: the administrator is asked; without the password it stays, with it it goes
+        let rooted = app("Rooted", "org.example.rooted"); var asked = 0
+        Disk.foreignTest = { $0.lastPathComponent == "Rooted.app" }
+        chmod(url("Applications").path, 0o555)
+        Disk.administrator = { _ in asked += 1; return "the password was not given, left alone" }
+        let refused = Disk.uninstall(rooted, leftovers: [])
+        check("root's app stays without the password, and says why", refused.done == 0 && there(rooted) && asked == 1 && (refused.failed.first ?? "").contains("password was not given"), "\(refused)")
+        _ = Disk.uninstall(a, leftovers: left); check("his own app never asks for the administrator", asked == 1 && there(a))
+        Disk.administrator = { _ in asked += 1; chmod(url("Applications").path, 0o755); return nil }
+        let given = Disk.uninstall(rooted, leftovers: [])
+        check("root's app goes with the password", given.done == 1 && !there(rooted) && asked == 2, "\(given)")
+        chmod(url("Applications").path, 0o755); Disk.administrator = nil; Disk.foreignTest = nil
         let yes = Disk.uninstall(a, leftovers: left)
         check("app and settings go", yes.done == 2 && !there(a) && !there(url("Library/Preferences/org.example.testone.plist")), "\(yes)")
         check("nothing else can be uninstalled", Disk.uninstall(URL(fileURLWithPath: "/System/Applications/Chess.app"), leftovers: []).done == 0)

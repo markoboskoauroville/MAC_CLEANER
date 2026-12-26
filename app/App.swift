@@ -4,7 +4,7 @@
 import SwiftUI
 import AppKit
 
-let VERSION = 7
+let VERSION = 8
 let APP_NAME = "Mac Cleaner (Mantra)"
 
 enum Page: String, CaseIterable, Identifiable {

@@ -671,10 +671,41 @@ enum Disk {
         }
         let n = size(app)
         do { try trashOne(app) } catch {
-            return Result(failed: [app.lastPathComponent + ": " + error.localizedDescription], notes: left.isEmpty ? [] : ["Its settings and files in the Library were left alone."])
+            var why = error.localizedDescription
+            // an installer left the app owned by root: the Finder asks for the password there, and so does this program
+            if foreign(app) {
+                if let no = makeMine(app) { why = no }
+                else { do { try trashOne(app); why = "" } catch { why = error.localizedDescription + " Allow Mac Cleaner in System Settings, Privacy & Security, App Management, then try again." } }
+            }
+            if !why.isEmpty {
+                return Result(failed: [app.lastPathComponent + ": " + why], notes: left.isEmpty ? [] : ["Its settings and files in the Library were left alone."])
+            }
         }
         var r = toTrash(left.map { $0.url }); r.done += 1; r.bytes += n
         return r
+    }
+
+    /// a real folder that belongs to another user (root, as a rule): moving it needs an administrator
+    static func foreign(_ u: URL) -> Bool {
+        if let f = foreignTest { return f(u) }
+        var st = stat()
+        return lstat(u.path, &st) == 0 && (st.st_mode & S_IFMT) == S_IFDIR && st.st_uid != getuid()
+    }
+    /// tests put their own administrator here
+    static var administrator: ((URL) -> String?)? = nil
+    static var foreignTest: ((URL) -> Bool)? = nil
+    /// The macOS password window, once: the app becomes yours, then it can go to the Trash like any other. nil when it worked.
+    static func makeMine(_ app: URL) -> String? {
+        if let a = administrator { return a(app) }
+        guard testHome == nil else { return "it belongs to another user" }
+        let path = app.path.replacingOccurrences(of: "\\", with: "\\\\").replacingOccurrences(of: "\"", with: "\\\"")
+        let name = app.deletingPathExtension().lastPathComponent.replacingOccurrences(of: "\\", with: "").replacingOccurrences(of: "\"", with: "")
+        let src = "do shell script \"/usr/sbin/chown -RPh \(getuid()) \" & quoted form of \"\(path)\" with prompt \"\(name) was installed by an administrator. Mac Cleaner needs your password to move it to the Trash.\" with administrator privileges"
+        var err: NSDictionary?
+        NSAppleScript(source: src)?.executeAndReturnError(&err)
+        guard let e = err else { return foreign(app) ? "it still belongs to another user" : nil }
+        if (e[NSAppleScript.errorNumber] as? Int) == -128 { return "it was installed by an administrator and the password was not given, left alone" }
+        return (e[NSAppleScript.errorMessage] as? String) ?? "the administrator step failed"
     }
 
     // MARK: Extensions
