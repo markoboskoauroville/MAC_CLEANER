@@ -1,5 +1,5 @@
 #!/bin/sh
-# build.sh: Mac Cleaner (Mantra).app, swiftc straight, signed "${SIGN:-Mantra Apps}". Run by the GitHub workflow only.
+# build.sh: Mac Cleaner (Mantra).app, swiftc straight, signed "${SIGN:-Mantra Apps}". Built on this Mac (tools/publish.sh).
 set -e
 cd "$(dirname "$0")"
 V=$(sed -n 's/^let VERSION = \([0-9]*\)/\1/p' app/App.swift)

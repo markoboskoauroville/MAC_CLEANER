@@ -4,7 +4,7 @@
 import SwiftUI
 import AppKit
 
-let VERSION = 6
+let VERSION = 7
 let APP_NAME = "Mac Cleaner (Mantra)"
 
 enum Page: String, CaseIterable, Identifiable {
@@ -730,7 +730,7 @@ struct Apps: View {
                 Words(options: [("applications", false), ("leftovers", true)], choice: $left)
                 Spacer()
                 if !left {
-                    TextField("Search", text: $q).textFieldStyle(.plain).font(.system(size: 13)).padding(.horizontal, 12).padding(.vertical, 6).frame(width: 200)
+                    ClearField("Search", text: $q).frame(width: 200)
                         .background(C.side, in: Capsule()).overlay(Capsule().strokeBorder(C.line, lineWidth: 1).allowsHitTesting(false))
                 }
             }.padding(.bottom, 10)
