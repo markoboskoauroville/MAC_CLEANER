@@ -4,7 +4,7 @@
 import SwiftUI
 import AppKit
 
-let VERSION = 8
+let VERSION = 9
 let APP_NAME = "Mac Cleaner (Mantra)"
 
 enum Page: String, CaseIterable, Identifiable {
@@ -907,5 +907,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
 @main struct MacCleaner: App {
     @NSApplicationDelegateAdaptor(AppDelegate.self) var d
+    init() {   // tests/bar_colour_test.py: answers and leaves before the app starts
+        let a = CommandLine.arguments
+        if a.contains("--print-bar-colour") { print(MenuMonitor.drawnColour(bad: a.contains("bad"))); exit(0) }
+    }
     var body: some Scene { Window(APP_NAME, id: "main") { Root() }.defaultSize(width: 1180, height: 760) }
 }

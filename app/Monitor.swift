@@ -37,9 +37,35 @@ final class MenuMonitor: NSObject {
     private func show() {
         guard let b = item?.button else { return }
         let words = last?.words ?? "…"
-        b.attributedTitle = NSAttributedString(string: words, attributes: [.font: NSFont.monospacedDigitSystemFont(ofSize: 11, weight: .regular),
-                                                                          .foregroundColor: last?.level == .bad ? NSColor.systemRed : NSColor.labelColor])
+        b.attributedTitle = MenuMonitor.title(words, bad: last?.level == .bad)
         b.setAccessibilityLabel(APP_NAME + ": " + (last?.lines.joined(separator: ", ") ?? "reading"))
+    }
+    /// his default colour for his apps in the menu bar (26.12.2026); the mark has no on state, so it is never gray
+    static let orange = NSColor(srgbRed: 0xe9 / 255, green: 0x85 / 255, blue: 0x3b / 255, alpha: 1)
+    /// the words as the status item gets them
+    static func title(_ words: String, bad: Bool) -> NSAttributedString {
+        NSAttributedString(string: words, attributes: [.font: NSFont.monospacedDigitSystemFont(ofSize: 11, weight: .regular),
+                                                       .foregroundColor: bad ? NSColor.systemRed : orange])
+    }
+    /// the colour really drawn: the words painted into a bitmap, its most solid pixel read (tests/bar_colour_test.py)
+    static func drawnColour(bad: Bool) -> String {
+        let t = title("224 GB 57% 48", bad: bad)
+        let w = Int(t.size().width.rounded(.up)) * 4, h = Int(t.size().height.rounded(.up)) * 4
+        guard let rep = NSBitmapImageRep(bitmapDataPlanes: nil, pixelsWide: w, pixelsHigh: h, bitsPerSample: 8,
+                                         samplesPerPixel: 4, hasAlpha: true, isPlanar: false, colorSpaceName: .deviceRGB,
+                                         bytesPerRow: 0, bitsPerPixel: 0)?.retagging(with: .sRGB),
+              let ctx = NSGraphicsContext(bitmapImageRep: rep) else { return "no bitmap" }
+        NSGraphicsContext.saveGraphicsState()
+        NSGraphicsContext.current = ctx
+        ctx.cgContext.scaleBy(x: 4, y: 4)
+        t.draw(at: .zero)
+        NSGraphicsContext.restoreGraphicsState()
+        var best: NSColor?
+        for x in 0..<w { for y in 0..<h {
+            if let c = rep.colorAt(x: x, y: y), c.alphaComponent > (best?.alphaComponent ?? 0.5) { best = c }
+        } }
+        guard let c = best else { return "nothing drawn" }
+        return String(format: "#%02x%02x%02x", Int((c.redComponent * 255).rounded()), Int((c.greenComponent * 255).rounded()), Int((c.blueComponent * 255).rounded()))
     }
     private func card() -> HoverCard.Content {
         let what = "Free disk, free memory and load. Click: open"
