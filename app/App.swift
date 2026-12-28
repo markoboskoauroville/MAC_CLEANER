@@ -4,7 +4,7 @@
 import SwiftUI
 import AppKit
 
-let VERSION = 9
+let VERSION = 10
 let APP_NAME = "Mac Cleaner (Mantra)"
 
 enum Page: String, CaseIterable, Identifiable {
@@ -398,10 +398,13 @@ extension View {
 struct Root: View {
     @StateObject var m = Model()
     @Environment(\.openWindow) private var openWindow
+    @State private var update = ""   // the updater's short line, beside the version
     var body: some View {
         VStack(spacing: 0) {
             HStack(spacing: 10) {
-                Text("MAC CLEANER").font(.system(size: 12, weight: .semibold)).tracking(3).foregroundStyle(C.acc2); Text("v\(VERSION)").font(.system(size: 11)).foregroundStyle(C.dim)
+                Text("MAC CLEANER").font(.system(size: 12, weight: .semibold)).tracking(3).foregroundStyle(C.acc2); Button { Updater.checkAtStart(delay: 0, manual: true) } label: { Text("v\(VERSION)").font(.system(size: 11)).foregroundStyle(C.dim).contentShape(Rectangle()) }
+                    .buttonStyle(.plain).help("Check for an update")
+                if !update.isEmpty { Text(update).font(.system(size: 11)).foregroundStyle(C.dim) }
                 if let t = Disk.testHome { Text("TEST HOME " + t).font(.system(size: 11, weight: .semibold)).foregroundStyle(C.er) }
                 if !m.busy.isEmpty { ProgressView().controlSize(.small); Text(m.busy).font(.system(size: 12)).foregroundStyle(C.dim) }
                 if m.canCancel { Button("Cancel") { m.cancel() }.buttonStyle(Pill(small: true)).keyboardShortcut(.cancelAction) }
@@ -433,6 +436,7 @@ struct Root: View {
             }
         }
         .background { ZStack { C.bg; Honeycomb() } }.foregroundStyle(C.ink).tint(C.acc).preferredColorScheme(.dark).frame(minWidth: 980, minHeight: 640)
+        .onAppear { Updater.onStatus = { update = $0 } }
         .onAppear {
             MenuMonitor.openWindow = { openWindow(id: "main") }
             DispatchQueue.global().async { let h = Sys.health(), a = Disk.fullAccess; DispatchQueue.main.async { m.health = h; m.access = a } }
